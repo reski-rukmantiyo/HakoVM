@@ -81,7 +81,7 @@ enum Sandbox {
                 try await p.delete()
                 return st.exitCode
             }, onExpire: {})
-            if ready == 127 { throw ValidationError("--systemd: image has no systemctl; install systemd and systemd-sysv first") }
+            if ready == 127 { throw HakoError("--systemd: image has no systemctl; install systemd and systemd-sysv first") }
             trace("systemd ready=\(ready.map(String.init) ?? "timeout")")
         }
 

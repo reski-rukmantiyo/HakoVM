@@ -25,7 +25,7 @@ enum Env {
     static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false, kernelOverride: String? = nil) async throws -> ContainerManager {
         let kpath = kernelOverride.map { URL(fileURLWithPath: $0) } ?? kernelPath
         guard FileManager.default.fileExists(atPath: kpath.path) else {
-            throw ValidationError("no kernel at \(kpath.path). Run `hako setup` first.")
+            throw HakoError("no kernel at \(kpath.path). Run `hako setup` first.")
         }
         var kernel = Kernel(path: kpath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
@@ -131,9 +131,16 @@ enum Env {
     }
     static func commitMeta(_ name: String) throws -> Meta {
         try validateCommitName(name)
-        guard let m = readMeta(commitsDir.appending(path: "\(name).json")) else { throw ValidationError("no commit named \(name)") }
+        guard let m = readMeta(commitsDir.appending(path: "\(name).json")) else { throw HakoError("no commit named \(name)") }
         return m
     }
+}
+
+/// A failure while running, not bad command-line input. ArgumentParser prints a
+/// ValidationError with the usage banner; any other error prints its message alone.
+struct HakoError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
 }
 
 /// Collects process output in memory.

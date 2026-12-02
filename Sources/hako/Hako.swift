@@ -116,7 +116,7 @@ struct Setup: AsyncParsableCommand {
             let (dl, _) = try await URLSession.shared.download(from: URL(string: Env.kernelURL)!)
             let bytes = try Data(contentsOf: dl)
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard digest == Env.kernelSHA256 else { throw ValidationError("kernel checksum mismatch: \(digest)") }
+            guard digest == Env.kernelSHA256 else { throw HakoError("kernel checksum mismatch: got \(digest), expected \(Env.kernelSHA256)") }
             try? fm.removeItem(at: Env.kernelPath)
             try bytes.write(to: Env.kernelPath)
             print("Kernel installed at \(Env.kernelPath.path)")
@@ -253,7 +253,7 @@ struct Commit: AsyncParsableCommand {
             let newBytes = size.mib()
             let current = try FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64 ?? meta.sizeInBytes
             guard newBytes > current else {
-                throw ValidationError("\(name) is already \(current / 1_048_576) MiB; resize only grows")
+                throw HakoError("\(name) is already \(current / 1_048_576) MiB; resize only grows")
             }
             let e2fsck = try Self.tool("e2fsck"), resize2fs = try Self.tool("resize2fs")
 
@@ -264,10 +264,12 @@ struct Commit: AsyncParsableCommand {
             try fh.truncate(atOffset: newBytes)
             try fh.close()
             // e2fsck: 0 = clean, 1 = errors fixed; anything higher is a failure.
-            guard try Self.exec(e2fsck, ["-f", "-p", tmp.path]) <= 1 else { throw ValidationError("e2fsck failed on \(name)") }
-            guard try Self.exec(resize2fs, [tmp.path]) == 0 else { throw ValidationError("resize2fs failed on \(name)") }
+            let fsck = try Self.exec(e2fsck, ["-f", "-p", tmp.path])
+            guard fsck <= 1 else { throw HakoError("e2fsck exited \(fsck) on \(name); disk not resized") }
+            let grow = try Self.exec(resize2fs, [tmp.path])
+            guard grow == 0 else { throw HakoError("resize2fs exited \(grow) on \(name); disk not resized") }
 
-            guard rename(tmp.path, path.path) == 0 else { throw ValidationError("replace \(path.path): \(String(cString: strerror(errno)))") }
+            guard rename(tmp.path, path.path) == 0 else { throw HakoError("replace \(path.path): \(String(cString: strerror(errno)))") }
             var updated = meta
             updated.sizeInBytes = newBytes
             try Env.writeMeta(updated, to: Env.commitsDir.appending(path: "\(name).json"))
@@ -279,7 +281,7 @@ struct Commit: AsyncParsableCommand {
             let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
             let dirs = path + ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
             if let hit = dirs.map({ "\($0)/\(name)" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return hit }
-            throw ValidationError("\(name) not found. Install it with: brew install e2fsprogs")
+            throw HakoError("\(name) not found. Install it with: brew install e2fsprogs")
         }
 
         static func exec(_ tool: String, _ args: [String]) throws -> Int32 {
