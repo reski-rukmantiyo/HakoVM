@@ -150,11 +150,10 @@ enum Sandbox {
             }
             try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
             try Env.clone(runfs, to: try Env.commitPath(name))
-            let base: Env.CommitMeta = try opts.from.map { try Env.commitMeta($0) }
+            let base: Env.Meta = try opts.from.map { try Env.commitMeta($0) }
                 ?? .init(image: Env.normalize(opts.image), sizeInBytes: opts.fsSize.mib(), created: Date())
-            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            try enc.encode(Env.CommitMeta(image: base.image, sizeInBytes: base.sizeInBytes, created: Date()))
-                .write(to: Env.commitsDir.appending(path: "\(name).json"))
+            try Env.writeMeta(.init(image: base.image, sizeInBytes: base.sizeInBytes, created: Date(), cpus: opts.cpus, memoryMiB: opts.memory),
+                              to: Env.commitsDir.appending(path: "\(name).json"))
             committed = name
         }
         trace("done")

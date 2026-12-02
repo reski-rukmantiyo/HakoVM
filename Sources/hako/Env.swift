@@ -105,7 +105,19 @@ enum Env {
         try FileManager.default.copyItem(at: src, to: dst)
     }
 
-    struct CommitMeta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date }
+    /// Describes a run directory (`meta.json`) or a commit (`NAME.json`).
+    /// cpus and memoryMiB are optional: commits made before they existed lack them.
+    struct Meta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date; var cpus: Int? = nil; var memoryMiB: UInt64? = nil }
+
+    static func writeMeta(_ m: Meta, to url: URL) throws {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        try enc.encode(m).write(to: url)
+    }
+    static func readMeta(_ url: URL) -> Meta? {
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return try? dec.decode(Meta.self, from: d)
+    }
 
     /// Commit names are a single path segment: letters, digits, dot, dash, underscore.
     static func validateCommitName(_ name: String) throws {
@@ -117,12 +129,10 @@ enum Env {
         try validateCommitName(name)
         return commitsDir.appending(path: "\(name).ext4")
     }
-    static func commitMeta(_ name: String) throws -> CommitMeta {
+    static func commitMeta(_ name: String) throws -> Meta {
         try validateCommitName(name)
-        let url = commitsDir.appending(path: "\(name).json")
-        guard let d = try? Data(contentsOf: url) else { throw ValidationError("no commit named \(name)") }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        return try dec.decode(CommitMeta.self, from: d)
+        guard let m = readMeta(commitsDir.appending(path: "\(name).json")) else { throw ValidationError("no commit named \(name)") }
+        return m
     }
 }
 

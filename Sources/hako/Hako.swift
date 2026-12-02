@@ -10,7 +10,7 @@ struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
-        subcommands: [Setup.self, Run.self, Bench.self, Pull.self, Commit.self, Mcp.self]
+        subcommands: [Setup.self, Run.self, Ls.self, Bench.self, Pull.self, Commit.self, Mcp.self]
     )
 }
 
@@ -53,6 +53,7 @@ extension CommonOptions {
         let dir = Env.store.appending(path: "containers").appending(path: id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try "\(getpid())".write(to: dir.appending(path: "pid"), atomically: true, encoding: .utf8)
+        try Env.writeMeta(.init(image: ref, sizeInBytes: size, created: Date(), cpus: cpus, memoryMiB: memory), to: dir.appending(path: "meta.json"))
         let runfs = dir.appending(path: "rootfs.ext4")
         try Env.clone(base, to: runfs)
         let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
@@ -182,23 +183,52 @@ struct Run: AsyncParsableCommand {
     }
 }
 
-/// Manage committed rootfs images.
-struct Commit: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "List or remove committed rootfs images", subcommands: [List.self, Remove.self], defaultSubcommand: List.self)
-    struct List: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(commandName: "ls")
-        func run() async throws {
-            let fm = FileManager.default
-            let items = (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? []
-            for f in items.filter({ $0.hasSuffix(".json") }).sorted() {
-                let name = String(f.dropLast(5))
-                let m = try Env.commitMeta(name)
-                let attrs = try? fm.attributesOfItem(atPath: (try Env.commitPath(name)).path)
-                let mb = ((attrs?[.size] as? UInt64) ?? 0) / 1_048_576
-                print("\(name)\t\(m.image)\t\(mb) MiB\t\(m.created.formatted(date: .abbreviated, time: .shortened))")
-            }
+/// List running sandboxes and saved commits.
+struct Ls: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "List running sandboxes and saved commits")
+
+    func run() async throws {
+        let fm = FileManager.default
+        var rows: [[String]] = [["NAME", "STATUS", "IMAGE", "CPUS", "MEMORY", "DISK", "CREATED", "UPDATED"]]
+        func row(_ name: String, _ status: String, _ m: Env.Meta, disk: URL) {
+            let updated = (try? fm.attributesOfItem(atPath: disk.path))?[.modificationDate] as? Date
+            rows.append([name, status, m.image, m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Self.size) ?? "-",
+                         Self.size(m.sizeInBytes / 1_048_576), Self.date(m.created), updated.map(Self.date) ?? "-"])
+        }
+
+        let runs = Env.store.appending(path: "containers")
+        for id in ((try? fm.contentsOfDirectory(atPath: runs.path)) ?? []).sorted() {
+            let d = runs.appending(path: id)
+            guard let txt = try? String(contentsOf: d.appending(path: "pid"), encoding: .utf8),
+                  let pid = pid_t(txt.trimmingCharacters(in: .whitespacesAndNewlines)), kill(pid, 0) == 0 || errno == EPERM,
+                  let m = Env.readMeta(d.appending(path: "meta.json")) else { continue }
+            row(id, "running", m, disk: d.appending(path: "rootfs.ext4"))
+        }
+        for f in ((try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? []).filter({ $0.hasSuffix(".json") }).sorted() {
+            let name = String(f.dropLast(5))
+            guard let m = try? Env.commitMeta(name) else { continue }
+            row(name, "committed", m, disk: try Env.commitPath(name))
+        }
+
+        let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+        for r in rows {
+            print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                .trimmingCharacters(in: .whitespaces))
         }
     }
+
+    static func size(_ mib: UInt64) -> String {
+        mib >= 1024 && mib % 1024 == 0 ? "\(mib / 1024) GiB" : mib >= 1024 ? String(format: "%.1f GiB", Double(mib) / 1024) : "\(mib) MiB"
+    }
+    static func date(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: d)
+    }
+}
+
+/// Remove committed rootfs images. `hako ls` lists them.
+struct Commit: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Remove committed rootfs images (list them with `hako ls`)", subcommands: [Remove.self])
     struct Remove: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "rm")
         @Argument var name: String

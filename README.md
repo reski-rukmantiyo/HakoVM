@@ -168,7 +168,7 @@ echo "ubuntu ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu
 chmod 440 /etc/sudoers.d/ubuntu
 usermod -aG docker ubuntu
 apt-get clean'
-hako commit ls     # u26-systemd should be listed
+hako ls            # u26-systemd should be listed
 ```
 
 The commit is saved only if the command exits 0. If `apt-get` fails because
@@ -209,7 +209,7 @@ hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
 hako run --network -- ...                  # give this run a NAT interface
 hako run --commit NAME -- ...             # save the rootfs after the command exits 0
 hako run --from NAME -- ...               # boot a clone of a commit
-hako commit ls | hako commit rm NAME      # manage commits
+hako ls | hako commit rm NAME             # list sandboxes and commits; remove a commit
 hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
 hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
 hako run -t -- /bin/bash                  # interactive shell inside the VM
