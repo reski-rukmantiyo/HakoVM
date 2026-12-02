@@ -81,7 +81,14 @@ hako run --privileged --from u26-systemd -- /bin/sh -c 'mount | head'
 ```bash
 hako ls                  # running sandboxes and saved commits
 hako commit rm py-ml
+hako commit resize py-deps --size 16384   # grow to 16 GiB (needs: brew install e2fsprogs)
 ```
+
+`--fs-size` has no effect with `--from`, and the guest cannot grow its own
+root online (`resize2fs: kernel does not support online resize with
+sparse_super2`). Use `hako commit resize` instead. It only grows. Do not run it
+while a session that will `--commit` to the same name is open, because that
+session overwrites the commit when it exits.
 
 ## For agents and scripts
 

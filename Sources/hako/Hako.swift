@@ -228,13 +228,67 @@ struct Ls: AsyncParsableCommand {
 
 /// Remove committed rootfs images. `hako ls` lists them.
 struct Commit: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Remove committed rootfs images (list them with `hako ls`)", subcommands: [Remove.self])
+    static let configuration = CommandConfiguration(abstract: "Manage committed rootfs images (list them with `hako ls`)", subcommands: [Remove.self, Resize.self])
     struct Remove: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "rm")
         @Argument var name: String
         func run() async throws {
             try? FileManager.default.removeItem(at: try Env.commitPath(name))
             try? FileManager.default.removeItem(at: Env.commitsDir.appending(path: "\(name).json"))
+        }
+    }
+
+    /// The guest can't grow its root online: the framework formats ext4 with
+    /// sparse_super2, which the kernel's online resize rejects. So grow offline here.
+    struct Resize: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Grow a commit's disk (needs e2fsprogs: brew install e2fsprogs)",
+            discussion: "Do not run while a session that will --commit to the same name is open: its exit overwrites the result.")
+        @Argument var name: String
+        @Option(name: .long, help: "New disk size in MiB") var size: UInt64
+
+        func run() async throws {
+            let meta = try Env.commitMeta(name)
+            let path = try Env.commitPath(name)
+            let newBytes = size.mib()
+            let current = try FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64 ?? meta.sizeInBytes
+            guard newBytes > current else {
+                throw ValidationError("\(name) is already \(current / 1_048_576) MiB; resize only grows")
+            }
+            let e2fsck = try Self.tool("e2fsck"), resize2fs = try Self.tool("resize2fs")
+
+            let tmp = Env.commitsDir.appending(path: ".resize-\(UUID().uuidString).ext4")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try Env.clone(path, to: tmp)
+            let fh = try FileHandle(forWritingTo: tmp)
+            try fh.truncate(atOffset: newBytes)
+            try fh.close()
+            // e2fsck: 0 = clean, 1 = errors fixed; anything higher is a failure.
+            guard try Self.exec(e2fsck, ["-f", "-p", tmp.path]) <= 1 else { throw ValidationError("e2fsck failed on \(name)") }
+            guard try Self.exec(resize2fs, [tmp.path]) == 0 else { throw ValidationError("resize2fs failed on \(name)") }
+
+            guard rename(tmp.path, path.path) == 0 else { throw ValidationError("replace \(path.path): \(String(cString: strerror(errno)))") }
+            var updated = meta
+            updated.sizeInBytes = newBytes
+            try Env.writeMeta(updated, to: Env.commitsDir.appending(path: "\(name).json"))
+            print("\(name): \(current / 1_048_576) MiB -> \(size) MiB")
+        }
+
+        /// e2fsprogs is keg-only in Homebrew, so look in its sbin as well as PATH.
+        static func tool(_ name: String) throws -> String {
+            let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+            let dirs = path + ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
+            if let hit = dirs.map({ "\($0)/\(name)" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return hit }
+            throw ValidationError("\(name) not found. Install it with: brew install e2fsprogs")
+        }
+
+        static func exec(_ tool: String, _ args: [String]) throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = args
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
         }
     }
 }
