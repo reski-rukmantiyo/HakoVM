@@ -44,6 +44,7 @@ enum Sandbox {
         opts: CommonOptions, cwd: String, command: [String], env: [String] = [],
         timeout: Int?, commit: String?, stream: Bool, tty: Bool = false
     ) async throws -> RunResult {
+        if let commit { try Env.validateCommitName(commit) }
         let total = Clock()
         let log = Env.makeLogger(verbose: opts.verbose)
         trace("manager init")
@@ -115,6 +116,22 @@ enum Sandbox {
             }
         }
         defer { resizeTask?.cancel() }
+        // Hand stop signals to the guest command so the run still ends through the
+        // clean stop below (unmount, sync) and can commit. Closing the terminal
+        // sends SIGHUP; without this, hako dies and the session's changes are lost.
+        let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+        let forwarder = AsyncSignalHandler.create(notify: stopSignals)
+        let forwardTask = Task {
+            for await sig in forwarder.signals {
+                trace("forwarding signal \(sig)")
+                try? await proc.kill(Signal(rawValue: sig))
+            }
+        }
+        defer {
+            forwardTask.cancel()
+            forwarder.cancel()
+            for sig in stopSignals { signal(sig, SIG_DFL) }
+        }
         var timedOut = false
         var status: ExitStatus
         // The agent-side timeout is unreliable when the guest is starved (fork
@@ -144,10 +161,17 @@ enum Sandbox {
         }
 
         var committed: String? = nil
-        if let name = commit {
-            guard status.exitCode == 0, !timedOut else {
-                throw ValidationError("command failed (exit \(status.exitCode)); not committing")
-            }
+        // An interactive shell's exit status is its last command's, not the
+        // session's, so with a tty any exit commits. Without a clean stop the
+        // guest never unmounted or synced the rootfs, so nothing commits.
+        let refusal: String? =
+            timedOut ? "command timed out"
+            : stopped == nil ? "the VM did not stop cleanly"
+            : status.exitCode != 0 && !tty ? "command exited \(status.exitCode)"
+            : nil
+        if let name = commit, let refusal {
+            FileHandle.standardError.write("hako: not committing \(name): \(refusal)\n".data(using: .utf8)!)
+        } else if let name = commit {
             try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
             try Env.clone(runfs, to: try Env.commitPath(name))
             let base: Env.Meta = try opts.from.map { try Env.commitMeta($0) }
