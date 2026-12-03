@@ -7,19 +7,28 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 ## Architecture
 
 ```
+Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
+  Basics.swift            # HakoError, ImageRef, CommitName, MountSpec, HostPath (kernel-accurate symlink resolve)
+  Output.swift            # CappedBuffer (bounded capture), TerminalFilter (escape filtering)
+  GitConfig.swift         # strict git-config parser + allowlist of harmless keys
+  Guard.swift             # ShareGuard (snapshot/restore protected paths), SymlinkQuarantine
+  ToolArgs.swift          # typed, range-checked access to MCP tool arguments
 Sources/hako/
-  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Exec, Ls, Bench, Commit, Mcp; CommonOptions.makeContainer
-  Sandbox.swift # Sandbox.run: boot → exec → bounded teardown → RunResult; withDeadline; HAKO_TRACE
-  Mcp.swift     # MCP stdio server (hand-rolled JSON-RPC, no SDK): hako_run, hako_commits
-  Exec.swift    # `hako exec`: per-run control.sock (unix socket, fds passed via SCM_RIGHTS); ControlServer + client
-  Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
-               # HandleWriter (Writer impls), Clock
-signing/vz.entitlements   # com.apple.security.virtualization
-~/.hako/                  # data dir: kernel/, store/, rootfs/, commits/
-docs/                     # architecture, design, performance, comparison, roadmap
-hooks/claude-code-bash.py # PreToolUse hook: Bash → hako run
+  Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions; HostTerminal
+  Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
+  Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
+  Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
+  Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
+  Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
+  IO.swift                # writers, stdin stream, withDeadline / shielded
+Tests/HakoCoreTests/      # swift test
+python/hakovm/            # stdlib-only client over `hako mcp`; gym.py = Gymnasium-style env
+examples/                 # agent_tools.py, rl_env.py, untrusted_file_triage.py
+hooks/claude-code-bash.py # PreToolUse hook: Bash → hako run / hako exec; test_hook.py
+scripts/redteam.sh        # pass/fail security checks against real VMs (make redteam)
 scripts/isobench.sh       # cross-runtime benchmark (docker/container/lima)
-install.sh                # curl | sh installer, pulls latest GitHub release
+signing/vz.entitlements   # com.apple.security.virtualization
+~/.hako/                  # data dir: kernel/, store/, snapshots/, commits/, run/, quarantine/
 ```
 
 Stack: hako → Containerization (ContainerManager, LinuxContainer, exec over
@@ -28,67 +37,73 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 
 ## Key facts
 
-- Framework pinned `exact: "0.44.0"` in Package.swift. Bump deliberately;
-  the vminit image reference in Env.swift must match the framework version.
+- Framework pinned `exact: "0.58.0"` in Package.swift. Bump deliberately; the
+  vminit image reference in Env.swift must match the framework version, and
+  `Env.version` must match the release tag (the release workflow checks it).
 - Binary must be codesigned with the virtualization entitlement or VM creation
   fails. `make build` does it. After a bare `swift build`, run `make sign`.
-- Networking is off by default. `--network` builds a `VmnetNetwork` (macOS 26
-  API; Package.swift declares `.macOS("26.0")`) and sets DNS. Works with the
-  ad-hoc signature, no vmnet entitlement needed.
-- Short image names are normalized Docker-style in `Env.normalize`
-  (`python:3.12-alpine` → `docker.io/library/python:3.12-alpine`). The
-  framework rejects unqualified refs.
+- **The guest is hostile.** Output, exit codes, file names and file contents
+  in a writable share are attacker-controlled. Anything the host does with
+  them belongs in HakoCore with a unit test. Only host-enforced controls
+  count: a read-only mount inside the guest is not one, `Mount.share(options:
+  ["ro"])` (a read-only VZ share) is.
+- The share guard and the symlink sweep run **after the VM has stopped**
+  (`Session.stop`). They work on paths; do not call them while a guest can
+  still race them.
+- `.git/config` edits are judged by an allowlist (`GitConfig.isHarmless`). The
+  parser returns nil on anything it is not sure git reads the same way, and nil
+  means "restore". Never loosen it without a parser-differential test.
+- Networking is off by default. `--network` builds a `VmnetNetwork`; the guest
+  then reaches the internet and host services bound to all interfaces.
+- VM size goes through `VMResources` in `mgr.create(..., vm:)`. Base images
+  are flattened once by `SnapshotManager` (cross-process locked) under
+  `~/.hako/snapshots/<MiB>/` and cloned per run; `--commit` clones the run's
+  disk to `~/.hako/commits/NAME.ext4` + `NAME.json` (tmp + rename).
 - `hako setup` downloads `vmlinux-arm64` from this repo's `kernel-6.12`
-  GitHub release (built from apple/containerization `kernel/` with
-  `make TARGET_ARCH=arm64`, needs the `container` CLI) and verifies SHA256
-  in `Env.kernelSHA256`. Rebuilding the kernel means a new release asset and
-  a new hash.
-- Rootfs: `Env.baseRootfs` flattens an image to `~/.hako/rootfs/<digest>-<MiB>.ext4`
-  once; each run `clonefile`s it into `~/.hako/store/containers/<id>/rootfs.ext4`
-  and passes it as `Mount.block` to `mgr.create(id, image:, rootfs:)`.
-  `--commit` clones the run's file to `~/.hako/commits/NAME.ext4` + `NAME.json`.
-- `--fs-size` with `--from` grows the cloned disk on the host before boot
-  (`Env.grow`: truncate, `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs).
-  `hako setup` runs `brew install e2fsprogs` when missing (warns, no fail, without brew);
-  `Env.e2fsTools` is the one lookup (PATH, then the keg sbin). It refuses to shrink. The guest cannot do it: the framework's ext4 formatter
-  sets `sparse_super2`, and the kernel will not resize that online.
-- `--lean` sets cpuOverhead 0, memoryOverhead 32 MiB, four mounts, no masked
-  or readonly paths. ~30 ms faster. Opt-in.
-- `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;
-  test it by piping a JSON tool call into it and running the printed command.
-- `run` strips a leading `--` from the passthrough args; ArgumentParser leaves
-  it in.
+  release (the tag is historical: the kernel inside reports 6.18.5) and
+  verifies `Env.kernelSHA256`.
+- `--fs-size` with `--from` grows the cloned disk on the host before boot, and
+  `hako commit resize` grows a commit in place (`Env.grow`: truncate,
+  `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs; `Env.e2fsTools` is the
+  one lookup). Both refuse to shrink. The guest cannot do it: the framework's
+  ext4 formatter sets `sparse_super2`, which the kernel will not resize online.
+  The tools run under `sandbox-exec` with a 600 s kill, because the image is
+  guest-written. `hako setup` runs `brew install e2fsprogs` only from a terminal.
+- `--lean --systemd` is refused: `--lean` drops the mounts systemd needs.
+- `--privileged` gives all capabilities and drops masked/read-only paths;
+  `--systemd` also boots `/sbin/init` and `Session.start` waits for
+  `systemctl is-system-running` before returning. Both live in `SandboxSpec`.
+- `-t` passes a `TtyIO` (size, resizes, signals) to `Session.exec`; the guest
+  pty merges stderr into stdout. `run -t` forwards SIGINT/SIGTERM/SIGHUP to the
+  guest (SIGKILL 5 s after SIGHUP/SIGTERM) so a closed window still commits;
+  raw mode and forwarding start only after boot; with a tty any non-timeout exit
+  commits. `exec -t` sends `{"stdin"}`, `{"eof"}` and `{"resize"}` lines after
+  the request on the holder socket; a dropped client cancels the command.
+- Each guest exec has its own PID namespace: `ps` in one `hako exec` does not
+  show processes of another. Test cross-exec liveness with a file, not `ps`.
+- hako's own failures exit 125 through the `cli {}` wrapper; a timeout is 124.
+  `--json` must print exactly one JSON object on every path.
+- Teardown is deadline-bounded (`withDeadline`, `shielded` in IO.swift). A
+  fork bomb starves vminitd; the host-side deadline plus `vm.stop()` handles
+  it. `HAKO_TRACE=1` prints phase timings to stderr; use it first for any hang.
+- MCP policy lives in `McpPolicy`; every tool argument goes through `ToolArgs`
+  (no force casts, no unchecked integer conversions).
+- The hook must fail closed: any exception becomes a `deny` decision.
 - zsh is the shell here. Word-splitting loops need `bash` or an array.
-
-- Teardown is deadline-bounded (`withDeadline` in Sandbox.swift). A fork bomb
-  starves vminitd so the agent-side `wait(timeoutInSeconds:)` never returns;
-  the host-side deadline plus `vm.stop()` (hypervisor level) handles it. The
-  CLI also arms a watchdog at timeout+30 s. `HAKO_TRACE=1` prints phase timings
-  to stderr; use it first for any hang.
-- `CommonOptions` can't be constructed with `init()`; use
-  `try CommonOptions.parse([])` (see Mcp.swift).
-- Every `Sandbox.run` serves `~/.hako/store/containers/<id>/control.sock` (mode 0600,
-  peer uid checked) once booted. `hako exec` sends its stdin/stdout/stderr fds plus one
-  JSON request line; the server execs with those fds directly, so there is no byte relay.
-  The server ignores SIGPIPE: a dead client must never kill the process that holds the VM.
-- `hako exec` signals go to the exec's process group through the agent's raw
-  `kill(pid: -leader)` RPC (vmexec `setsid`s each exec, so `LinuxProcess.pid`
-  is the pgid). Do not use a helper exec for this: an orphan writer flooding
-  stdout spins vminitd's relay loop, and no new guest process can start until
-  it stops. Do not stall the stdout writer either; vminitd's vsock write blocks
-  and the whole VM wedges.
-- Red-team script: `scripts/redteam.sh`; findings and fixes in docs/security.md.
 
 ## Build & test
 
 ```bash
-make build
-.build/release/hako bench --execs 20         # boot ~300ms, exec ~10ms expected
-.build/release/hako run --mount /tmp/x:/work -- /bin/sh -c 'ls /work'
+make build                                   # release build + sign
+make test                                    # swift test + hook test, no VM needed
+make redteam                                 # security checks on real VMs (needs `hako setup`; python checks need a py-deps commit)
+.build/release/hako bench --execs 20         # boot ~250 ms, exec ~10 ms expected
+HAKO_HOME=/some/scratch/.hako .build/release/hako ...   # never test against a real ~/.hako
 ```
 
-There are no unit tests yet. `bench` is the regression check; record numbers
-in PRs touching boot or exec.
+Record `hako bench` numbers in PRs touching boot or exec. CI compiles (debug,
+dependencies cached) and runs the unit tests; it cannot boot VMs. The release
+build is first made when a tag is pushed, so run `make build` before tagging.
 
 ## Reference source
 

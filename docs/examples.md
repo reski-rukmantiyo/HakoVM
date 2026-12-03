@@ -44,6 +44,24 @@ hako run -t -- /bin/sh
 hako run -t --image ubuntu:24.04 -- /bin/bash
 ```
 
+## Persistent sandboxes
+
+`hako up` boots a VM that stays up until `hako down` or its idle timeout
+(30 minutes by default). Each `hako exec` runs a new command in it.
+
+```bash
+hako up dev --network --image python:3.12-alpine
+hako exec dev -- pip install requests
+hako exec -t dev                        # interactive shell; /bin/sh when no command is given
+hako exec -t dev -- /bin/sh -l
+echo data | hako exec -i dev -- wc -c   # forward stdin
+hako commit save dev dev-snap           # save the disk while it runs
+hako ps
+hako down dev --commit dev-final
+```
+
+Closing the terminal of a `hako exec -t` stops that command. The sandbox stays up.
+
 ## Save state (commit)
 
 Without `-t`, the commit is saved only if the command exits 0. With `-t`,
@@ -80,15 +98,18 @@ hako run --privileged --from u26-systemd -- /bin/sh -c 'mount | head'
 
 ```bash
 hako ls                  # running sandboxes and saved commits
+hako commit ls           # commits only
 hako commit rm py-ml
-hako commit resize py-deps --size 16384   # grow to 16 GiB (needs: brew install e2fsprogs)
+hako commit resize py-deps --size 16384   # grow to 16 GiB in place
+hako run --from py-deps --fs-size 16384 -- df -h /   # grow this run's copy only
 ```
 
-`--fs-size` has no effect with `--from`, and the guest cannot grow its own
-root online (`resize2fs: kernel does not support online resize with
-sparse_super2`). Use `hako commit resize` instead. It only grows. Do not run it
-while a session that will `--commit` to the same name is open, because that
-session overwrites the commit when it exits.
+Growing needs e2fsprogs; `hako setup` installs it with Homebrew. The guest
+cannot grow its own root online (`resize2fs: kernel does not support online
+resize with sparse_super2`), so hako grows the disk on the host before boot.
+Neither command shrinks a disk. Do not run `commit resize` while a session
+that will commit to the same name is open, because that session replaces the
+commit when it exits.
 
 ## For agents and scripts
 
@@ -103,16 +124,17 @@ hako run --verbose -- /bin/true         # framework debug logs
 ```bash
 claude mcp add hako -- hako mcp
 claude mcp add hako -- hako mcp --image python:3.12-alpine --mount "$PWD:/work"
-claude mcp add hako -- hako mcp --allow-network --allow-mounts
+claude mcp add hako -- hako mcp --allow-network --allow-mount-under "$HOME/src"
 ```
 
-The server refuses network and extra mounts unless it starts with
-`--allow-network` or `--allow-mounts`.
+The server refuses network, uncached images and extra mounts unless it starts
+with `--allow-network`, `--allow-pull`, or `--allow-mount-under` / `--allow-mounts`.
+See `hako mcp --help` for the limits it enforces.
 
 ## Benchmark
 
 ```bash
 hako bench --execs 20                   # expected boot ~300 ms, exec ~10 ms
-hako bench --lean --execs 50
+hako bench --lean --execs 50 --json
 hako bench --kernel /path/to/vmlinux --kernel-arg quiet
 ```
