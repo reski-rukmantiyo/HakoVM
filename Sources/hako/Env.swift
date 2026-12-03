@@ -105,6 +105,48 @@ enum Env {
         try FileManager.default.copyItem(at: src, to: dst)
     }
 
+    /// e2fsprogs from Homebrew. The guest cannot grow hako disks: the framework's
+    /// formatter sets sparse_super2, which the kernel will not resize online.
+    struct E2fsTools { var e2fsck: String; var resize2fs: String }
+
+    /// Homebrew installs e2fsprogs keg-only, so its sbin is searched after PATH.
+    static let e2fsKegDirs = ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
+
+    static func e2fsTools() -> E2fsTools? {
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        for dir in path + e2fsKegDirs {
+            let t = E2fsTools(e2fsck: "\(dir)/e2fsck", resize2fs: "\(dir)/resize2fs")
+            if FileManager.default.isExecutableFile(atPath: t.e2fsck) && FileManager.default.isExecutableFile(atPath: t.resize2fs) { return t }
+        }
+        return nil
+    }
+
+    static func requireE2fsTools() throws -> E2fsTools {
+        guard let t = e2fsTools() else { throw HakoError("growing a disk needs e2fsprogs. Run `hako setup` or `brew install e2fsprogs`") }
+        return t
+    }
+
+    /// Extend an unmounted ext4 image file to `size` bytes and grow its filesystem to fill it.
+    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools) throws {
+        let h = try FileHandle(forWritingTo: disk)
+        try h.truncate(atOffset: size)
+        try h.close()
+        // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
+        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", disk.path], [0, 1]), (tools.resize2fs, [disk.path], [0])] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = args
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = out
+            try p.run()
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            guard okCodes.contains(Int(p.terminationStatus)) else {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (exit \(p.terminationStatus)): \(text)")
+            }
+        }
+    }
+
     /// Describes a run directory (`meta.json`) or a commit (`NAME.json`).
     /// cpus and memoryMiB are optional: commits made before they existed lack them.
     struct Meta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date; var cpus: Int? = nil; var memoryMiB: UInt64? = nil }

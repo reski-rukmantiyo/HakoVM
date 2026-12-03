@@ -181,10 +181,11 @@ enum Sandbox {
         } else if let name = commit {
             try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
             try Env.clone(runfs, to: try Env.commitPath(name))
-            let base: Env.Meta = try opts.from.map { try Env.commitMeta($0) }
-                ?? .init(image: Env.normalize(opts.image), sizeInBytes: opts.fsSize.mib(), created: Date())
-            try Env.writeMeta(.init(image: base.image, sizeInBytes: base.sizeInBytes, created: Date(), cpus: opts.cpus, memoryMiB: opts.memory),
-                              to: Env.commitsDir.appending(path: "\(name).json"))
+            guard var meta = Env.readMeta(runfs.deletingLastPathComponent().appending(path: "meta.json")) else {
+                throw ValidationError("run metadata missing; not committing")
+            }
+            meta.created = Date()
+            try Env.writeMeta(meta, to: Env.commitsDir.appending(path: "\(name).json"))
             committed = name
         }
         trace("done")

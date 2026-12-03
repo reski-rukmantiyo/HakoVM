@@ -248,6 +248,7 @@ hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
 hako run --network -- ...                  # give this run a NAT interface
 hako run --commit NAME -- ...             # save the rootfs after the command exits 0 (any exit with -t)
 hako run --from NAME -- ...               # boot a clone of a commit
+hako run --from NAME --fs-size 16384 -- ...  # grow the commit's disk (needs `brew install e2fsprogs`; never shrinks)
 hako ls | hako commit rm NAME             # list sandboxes and commits; remove a commit
 hako exec [-t] NAME -- <cmd...>           # run a command in a running sandbox (from `hako ls`)
 hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)

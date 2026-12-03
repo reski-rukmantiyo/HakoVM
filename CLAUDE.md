@@ -47,6 +47,11 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   once; each run `clonefile`s it into `~/.hako/store/containers/<id>/rootfs.ext4`
   and passes it as `Mount.block` to `mgr.create(id, image:, rootfs:)`.
   `--commit` clones the run's file to `~/.hako/commits/NAME.ext4` + `NAME.json`.
+- `--fs-size` with `--from` grows the cloned disk on the host before boot
+  (`Env.grow`: truncate, `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs).
+  `hako setup` runs `brew install e2fsprogs` when missing (warns, no fail, without brew);
+  `Env.e2fsTools` is the one lookup (PATH, then the keg sbin). It refuses to shrink. The guest cannot do it: the framework's ext4 formatter
+  sets `sparse_super2`, and the kernel will not resize that online.
 - `--lean` sets cpuOverhead 0, memoryOverhead 32 MiB, four mounts, no masked
   or readonly paths. ~30 ms faster. Opt-in.
 - `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;

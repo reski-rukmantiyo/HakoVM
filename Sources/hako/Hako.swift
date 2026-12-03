@@ -19,7 +19,7 @@ struct CommonOptions: ParsableArguments {
     var image: String = "ghcr.io/linuxcontainers/alpine:3.20"
     @Option(name: .long) var cpus: Int = 2
     @Option(name: .long, help: "Memory in MiB") var memory: UInt64 = 1024
-    @Option(name: .long, help: "Rootfs size in MiB") var fsSize: UInt64 = 2048
+    @Option(name: .long, help: "Rootfs size in MiB (default 2048). With --from, grows the commit's disk and filesystem; shrinking is refused") var fsSize: UInt64?
     @Option(name: .long, help: "Host dir to share, host:guest") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
@@ -35,16 +35,22 @@ struct CommonOptions: ParsableArguments {
 
 extension CommonOptions {
     /// Resolve image + base rootfs, clone a private rootfs for this run, build the container.
-    func makeContainer(_ mgr: inout ContainerManager, id: String) async throws -> (LinuxContainer, URL) {
+    func makeContainer(_ mgr: inout ContainerManager, id: String) async throws -> (container: LinuxContainer, runfs: URL) {
         let store = mgr.imageStore
         let ref: String
         let base: URL
         let size: UInt64
+        var growTools: Env.E2fsTools? = nil
         if let from {
             let meta = try Env.commitMeta(from)
-            ref = meta.image; size = meta.sizeInBytes; base = try Env.commitPath(from)
+            ref = meta.image; base = try Env.commitPath(from)
+            size = fsSize?.mib() ?? meta.sizeInBytes
+            guard size >= meta.sizeInBytes else {
+                throw ValidationError("--fs-size \(size / 1_048_576) MiB is smaller than commit '\(from)' (\(meta.sizeInBytes / 1_048_576) MiB); shrinking is not supported")
+            }
+            if size > meta.sizeInBytes { growTools = try Env.requireE2fsTools() }
         } else {
-            ref = Env.normalize(image); size = fsSize.mib()
+            ref = Env.normalize(image); size = (fsSize ?? 2048).mib()
             let img = try await store.get(reference: ref, pull: true)
             base = try await Env.baseRootfs(for: img, sizeInBytes: size)
         }
@@ -56,6 +62,7 @@ extension CommonOptions {
         try Env.writeMeta(.init(image: ref, sizeInBytes: size, created: Date(), cpus: cpus, memoryMiB: memory), to: dir.appending(path: "meta.json"))
         let runfs = dir.appending(path: "rootfs.ext4")
         try Env.clone(base, to: runfs)
+        if let growTools { try Env.grow(runfs, to: size, with: growTools) }
         let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
         let c = try await mgr.create(id, image: img, rootfs: rootfs, networking: network) { cfg in try self.apply(to: &cfg) }
         return (c, runfs)
@@ -105,7 +112,7 @@ extension CommonOptions {
 
 /// One-time host setup: kernel, guest init, a base image.
 struct Setup: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Download the kernel and cache the base images")
+    static let configuration = CommandConfiguration(abstract: "Download the kernel, cache the base images, install e2fsprogs")
     @Flag(name: .long) var force = false
 
     func run() async throws {
@@ -129,7 +136,33 @@ struct Setup: AsyncParsableCommand {
             _ = try await store.get(reference: ref, pull: true)
             print("cached \(ref) (\(Int(c.ms)) ms)")
         }
+        try installE2fsprogs()
         print("Ready. Try: hako run -- uname -a")
+    }
+
+    /// `--fs-size --from` and `commit resize` grow disks on the host with e2fsprogs.
+    /// Without Homebrew this only warns: everything else works without it.
+    func installE2fsprogs() throws {
+        if let t = Env.e2fsTools() {
+            print("e2fsprogs present at \(URL(fileURLWithPath: t.e2fsck).deletingLastPathComponent().path)")
+            return
+        }
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        guard let brew = (path + ["/opt/homebrew/bin", "/usr/local/bin"]).map({ "\($0)/brew" })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            print("warning: Homebrew not found; skipping e2fsprogs. Growing disks (--fs-size with --from, commit resize) needs `brew install e2fsprogs`.")
+            return
+        }
+        print("Installing e2fsprogs with Homebrew...")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: brew)
+        p.arguments = ["install", "e2fsprogs"]
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0, Env.e2fsTools() != nil else {
+            throw HakoError("`brew install e2fsprogs` failed (exit \(p.terminationStatus))")
+        }
+        print("e2fsprogs installed")
     }
 }
 
@@ -242,7 +275,7 @@ struct Commit: AsyncParsableCommand {
     /// sparse_super2, which the kernel's online resize rejects. So grow offline here.
     struct Resize: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Grow a commit's disk (needs e2fsprogs: brew install e2fsprogs)",
+            abstract: "Grow a commit's disk (needs e2fsprogs; `hako setup` installs it)",
             discussion: "Do not run while a session that will --commit to the same name is open: its exit overwrites the result.")
         @Argument var name: String
         @Option(name: .long, help: "New disk size in MiB") var size: UInt64
@@ -255,42 +288,17 @@ struct Commit: AsyncParsableCommand {
             guard newBytes > current else {
                 throw HakoError("\(name) is already \(current / 1_048_576) MiB; resize only grows")
             }
-            let e2fsck = try Self.tool("e2fsck"), resize2fs = try Self.tool("resize2fs")
+            let tools = try Env.requireE2fsTools()
 
             let tmp = Env.commitsDir.appending(path: ".resize-\(UUID().uuidString).ext4")
             defer { try? FileManager.default.removeItem(at: tmp) }
             try Env.clone(path, to: tmp)
-            let fh = try FileHandle(forWritingTo: tmp)
-            try fh.truncate(atOffset: newBytes)
-            try fh.close()
-            // e2fsck: 0 = clean, 1 = errors fixed; anything higher is a failure.
-            let fsck = try Self.exec(e2fsck, ["-f", "-p", tmp.path])
-            guard fsck <= 1 else { throw HakoError("e2fsck exited \(fsck) on \(name); disk not resized") }
-            let grow = try Self.exec(resize2fs, [tmp.path])
-            guard grow == 0 else { throw HakoError("resize2fs exited \(grow) on \(name); disk not resized") }
-
+            try Env.grow(tmp, to: newBytes, with: tools)
             guard rename(tmp.path, path.path) == 0 else { throw HakoError("replace \(path.path): \(String(cString: strerror(errno)))") }
             var updated = meta
             updated.sizeInBytes = newBytes
             try Env.writeMeta(updated, to: Env.commitsDir.appending(path: "\(name).json"))
             print("\(name): \(current / 1_048_576) MiB -> \(size) MiB")
-        }
-
-        /// e2fsprogs is keg-only in Homebrew, so look in its sbin as well as PATH.
-        static func tool(_ name: String) throws -> String {
-            let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
-            let dirs = path + ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
-            if let hit = dirs.map({ "\($0)/\(name)" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return hit }
-            throw HakoError("\(name) not found. Install it with: brew install e2fsprogs")
-        }
-
-        static func exec(_ tool: String, _ args: [String]) throws -> Int32 {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: tool)
-            p.arguments = args
-            try p.run()
-            p.waitUntilExit()
-            return p.terminationStatus
         }
     }
 }
