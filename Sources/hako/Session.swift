@@ -273,7 +273,9 @@ actor Session {
                             killer = Task {
                                 guard (try? await Task.sleep(for: .seconds(5))) != nil else { return }
                                 trace("grace expired; SIGKILL")
-                                try? await proc.kill(.kill)
+                                // A starved guest never answers the kill; then stop the VM itself.
+                                let killed: Bounded<Void> = await shielded(3) { try await proc.kill(.kill) }
+                                if !killed.finished { await self.hardStop() }
                             }
                         }
                     }

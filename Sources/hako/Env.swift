@@ -197,19 +197,34 @@ enum Env {
     /// Extends an unmounted ext4 image file to `size` bytes and grows its filesystem to fill it.
     ///
     /// The image was written by a guest, so e2fsprogs parses hostile metadata. Each
-    /// tool runs under `sandbox-exec` with no network and write access to this one
-    /// file only, and is killed after `deadline` seconds.
+    /// tool runs under `sandbox-exec`, denied by default: it may read system
+    /// libraries, Homebrew and the image, write only the image, and is killed after
+    /// `deadline` seconds. Your files stay unreadable to an exploited tool.
     static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools, deadline: Double = 600) throws {
         let h = try FileHandle(forWritingTo: disk)
         try h.truncate(atOffset: size)
         try h.close()
         func sbString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
-        let real = disk.resolvingSymlinksInPath().path
+        // The sandbox matches kernel paths (/private/tmp, not /tmp), which only realpath gives.
+        func realPath(_ p: String) throws -> String {
+            guard let r = Darwin.realpath(p, nil) else { throw HakoError("cannot resolve \(p): \(String(cString: strerror(errno)))") }
+            defer { free(r) }
+            return String(cString: r)
+        }
+        let real = try realPath(disk.path)
         // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
         for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", real], [0, 1]), (tools.resize2fs, [real], [0])] {
+            let exe = try realPath(tool)
+            let prefix = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent().path
             let profile = """
-                (version 1)(allow default)(deny network*)(deny process-fork)
-                (deny file-write*)(allow file-write* (literal \(sbString(real))) (literal "/dev/null") (literal "/dev/tty"))
+                (version 1)(deny default)
+                (allow process-exec (literal \(sbString(exe))))
+                (allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System") (subpath "/usr/share")
+                    (subpath "/private/var/db/timezone") (subpath "/opt/homebrew") (subpath "/usr/local") (subpath \(sbString(prefix)))
+                    (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal \(sbString(real))))
+                (allow file-read-metadata)
+                (allow file-write* (literal \(sbString(real))) (literal "/dev/null"))
+                (allow sysctl-read)
                 """
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")

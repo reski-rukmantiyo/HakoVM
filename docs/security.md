@@ -172,9 +172,10 @@ forwarded unless you pass `--env`.
 - **Growing a disk parses guest-written metadata on the host.** `--fs-size`
   with `--from` and `hako commit resize` run Homebrew's `e2fsck` and
   `resize2fs` on a commit image the guest wrote. Each runs under
-  `sandbox-exec` (no network, no forks, writes only to that image) and is
-  killed after 600 s. A memory-safety bug in e2fsprogs could still run code
-  with read access to your files. Do not grow commits made by untrusted code;
+  `sandbox-exec`, denied by default (it reads system libraries, Homebrew and
+  the image, and writes only the image), and is
+  killed after 600 s. An exploited tool could still corrupt that image or
+  spend CPU until the deadline. Prefer not to grow commits made by untrusted code;
   growing inside a throwaway VM is on the roadmap.
 - **Guest init is fetched by tag.** `vminit:<framework version>` comes from
   Apple's registry by tag and is not pinned by digest in this repository.
