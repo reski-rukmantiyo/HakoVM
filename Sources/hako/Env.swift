@@ -194,6 +194,22 @@ enum Env {
         return t
     }
 
+    /// Non-system libraries a binary links, from `otool -L`.
+    static func linkedLibraries(_ exe: String) throws -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/otool")
+        p.arguments = ["-L", exe]
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        try p.run()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return text.split(separator: "\n").dropFirst().compactMap { line in
+            let path = line.trimmingCharacters(in: .whitespaces).components(separatedBy: " (").first ?? ""
+            return path.hasPrefix("/usr/lib/") || path.hasPrefix("/System/") || path.isEmpty ? nil : path
+        }
+    }
+
     /// Extends an unmounted ext4 image file to `size` bytes and grows its filesystem to fill it.
     ///
     /// The image was written by a guest, so e2fsprogs parses hostile metadata. Each
@@ -215,12 +231,19 @@ enum Env {
         // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
         for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", real], [0, 1]), (tools.resize2fs, [real], [0])] {
             let exe = try realPath(tool)
-            let prefix = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent().path
+            let roots = ["/opt/homebrew/", "/usr/local/", "/opt/local/", "/nix/store/"]
+            guard roots.contains(where: { exe.hasPrefix($0) }) else {
+                throw HakoError("\(exe) is not under a package manager prefix; install e2fsprogs with Homebrew")
+            }
+            // The tool's own package directory (…/Cellar/e2fsprogs/<version>) and each library it links.
+            let keg = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent().path
+            let libs = try linkedLibraries(exe).compactMap { try? realPath($0) }
             let profile = """
                 (version 1)(deny default)
                 (allow process-exec (literal \(sbString(exe))))
                 (allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System") (subpath "/usr/share")
-                    (subpath "/private/var/db/timezone") (subpath "/opt/homebrew") (subpath "/usr/local") (subpath \(sbString(prefix)))
+                    (subpath "/private/var/db/timezone") (subpath \(sbString(keg)))
+                    \(libs.map { "(literal \(sbString($0)))" }.joined(separator: " "))
                     (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal \(sbString(real))))
                 (allow file-read-metadata)
                 (allow file-write* (literal \(sbString(real))) (literal "/dev/null"))

@@ -62,9 +62,11 @@ enum Sandbox {
         }
         // An interactive shell exits with its last command's status, not the
         // session's, so with a tty any exit that was not a timeout commits.
-        let clean = outcome.map { ($0.exit == 0 || tty != nil) && !$0.timedOut && !$0.cancelled } ?? false
+        // A VM stopped at the hypervisor never unmounted its disk, so it never commits.
+        let dead = await session.dead
+        let clean = !dead && (outcome.map { ($0.exit == 0 || tty != nil) && !$0.timedOut && !$0.cancelled } ?? false)
         if commit != nil && !clean && result.error == nil {
-            result.error = "command exited \(result.exit); not committing"
+            result.error = dead ? "the sandbox stopped answering; not committing" : "command exited \(result.exit); not committing"
         }
         do {
             let report = try await session.stop(commit: clean ? commit : nil, overwrite: overwriteCommit, hurry: !clean)

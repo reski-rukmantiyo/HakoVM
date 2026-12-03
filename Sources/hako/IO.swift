@@ -65,6 +65,37 @@ struct HandleStream: ReaderStream {
     }
 }
 
+/// A value set once by whichever side gets there first; `value` waits for it.
+final class Once<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: T?
+    private var done = false
+    private var waiters: [CheckedContinuation<T, Never>] = []
+
+    func resolve(_ v: T) {
+        let ws: [CheckedContinuation<T, Never>] = lock.withLock {
+            guard !done else { return [] }
+            done = true; result = v
+            defer { waiters = [] }
+            return waiters
+        }
+        for w in ws { w.resume(returning: v) }
+    }
+
+    var value: T {
+        get async {
+            await withCheckedContinuation { c in
+                let ready: T? = lock.withLock {
+                    if done { return result }
+                    waiters.append(c)
+                    return nil
+                }
+                if let ready { c.resume(returning: ready) }
+            }
+        }
+    }
+}
+
 /// How a bounded operation ended.
 enum Bounded<T: Sendable>: Sendable {
     case done(T)

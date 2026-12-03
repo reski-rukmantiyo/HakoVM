@@ -258,6 +258,9 @@ actor Session {
             if isTty { p.terminal = true } else { p.stderr = stderr }
         }
         try await proc.start()
+        // The wait below can outlive a hard stop: the agent RPC does not always
+        // fail once the VM is gone. The killer settles it instead (nil = hard-stopped).
+        let settle = Once<Bounded<ExitStatus?>?>()
         var ttyTasks: [Task<Void, Never>] = []
         if let tty {
             try? await proc.resize(to: tty.size)
@@ -275,7 +278,10 @@ actor Session {
                                 trace("grace expired; SIGKILL")
                                 // A starved guest never answers the kill; then stop the VM itself.
                                 let killed: Bounded<Void> = await shielded(3) { try await proc.kill(.kill) }
-                                if !killed.finished { await self.hardStop() }
+                                if !killed.finished {
+                                    await self.hardStop()
+                                    settle.resolve(nil)
+                                }
                             }
                         }
                     }
@@ -289,14 +295,24 @@ actor Session {
         let timeout = req.timeout
         let hostDeadline = timeout.map { Double($0) + 1.0 } ?? 1e9
         trace("waiting (timeout \(timeout.map(String.init) ?? "none"))")
-        let waited: Bounded<ExitStatus?> = await withDeadline(hostDeadline) {
-            do {
-                return try await proc.wait(timeoutInSeconds: timeout.map { Int64($0) })
-            } catch let e as ContainerizationError where e.code == .timeout {
-                return nil                                    // the guest agent's own timeout fired
+        let waitTask = Task { () -> Bounded<ExitStatus?> in
+            await withDeadline(hostDeadline) { () -> ExitStatus? in
+                do {
+                    return try await proc.wait(timeoutInSeconds: timeout.map { Int64($0) })
+                } catch let e as ContainerizationError where e.code == .timeout {
+                    return nil                                    // the guest agent's own timeout fired
+                }
             }
         }
+        Task { settle.resolve(await waitTask.value) }
+        let settled = await withTaskCancellationHandler { await settle.value } onCancel: { waitTask.cancel() }
         var out = ExecOutcome(exit: 0, ms: 0)
+        guard let waited = settled else {
+            // Stopped at the hypervisor after a hangup the command ignored.
+            out.exit = 137
+            out.ms = Int(t.ms)
+            return out
+        }
         switch waited {
         case .done(let st?):
             out.exit = st.exitCode
