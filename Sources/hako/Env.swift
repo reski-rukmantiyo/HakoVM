@@ -204,6 +204,7 @@ enum Env {
         try p.run()
         let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw HakoError("growing a disk needs otool from the Xcode Command Line Tools: xcode-select --install") }
         return text.split(separator: "\n").dropFirst().compactMap { line in
             let path = line.trimmingCharacters(in: .whitespaces).components(separatedBy: " (").first ?? ""
             return path.hasPrefix("/usr/lib/") || path.hasPrefix("/System/") || path.isEmpty ? nil : path
@@ -236,7 +237,10 @@ enum Env {
                 throw HakoError("\(exe) is not under a package manager prefix; install e2fsprogs with Homebrew")
             }
             // The tool's own package directory (…/Cellar/e2fsprogs/<version>) and each library it links.
-            let keg = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent().path
+            // …/Cellar/e2fsprogs/<version> or /nix/store/<hash>-e2fsprogs; a shallower
+            // parent is a whole prefix (/opt/local, /usr/local), so use the tool's own directory.
+            let up2 = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent()
+            let keg = up2.pathComponents.count >= 4 ? up2.path : URL(fileURLWithPath: exe).deletingLastPathComponent().path
             let libs = try linkedLibraries(exe).compactMap { try? realPath($0) }
             let profile = """
                 (version 1)(deny default)

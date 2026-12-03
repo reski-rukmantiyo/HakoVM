@@ -231,9 +231,10 @@ actor Session {
 
     private func hardStop() async {
         trace("hard stop: vm.stop()")
+        // Set before the await: readers take `dead` to mean the hypervisor stop has begun.
+        dead = true
         let vm = self.vm
         let r: Bounded<Void> = await shielded(5) { try await vm?.stop() }
-        dead = true
         trace("hard stop done: \(r.finished)")
     }
 
