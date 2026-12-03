@@ -85,6 +85,12 @@ enum Sandbox {
             trace("systemd ready=\(ready.map(String.init) ?? "timeout")")
         }
 
+        let control = try ControlServer(
+            path: Env.store.appending(path: "containers").appending(path: id).appending(path: "control.sock").path,
+            container: container, allCapabilities: opts.allCapabilities)
+        defer { control.stop() }
+        trace("control socket \(control.path)")
+
         let out = BufferWriter(), err = BufferWriter()
         let argv = command.first == "--" ? Array(command.dropFirst()) : command
         let term: Terminal? = tty ? try Terminal.current : nil
@@ -147,6 +153,7 @@ enum Sandbox {
             _ = await withDeadline(3, { try await proc.kill(.kill); _ = try await proc.wait(timeoutInSeconds: 2) }, onExpire: {})
         }
         trace("wait done timedOut=\(timedOut) exit=\(status.exitCode)")
+        control.stop()
         _ = await withDeadline(3, { try await proc.delete() }, onExpire: {})
         trace("proc deleted; stopping container")
         let stopped = await withDeadline(timedOut ? 3 : 10, { try await container.stop() }, onExpire: hardStop)

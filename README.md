@@ -209,6 +209,34 @@ typed. Without `-t`, the commit is saved only if the command exits 0. In both
 modes, hako does not commit after `--timeout` expires or if the VM does not
 stop cleanly. It prints `hako: not committing NAME: <reason>` instead.
 
+### Open another shell in a running VM
+
+Find the sandbox name with `hako ls`. Then attach to it from another terminal:
+
+```bash
+hako ls                                           # NAME column, e.g. hako-4b514463
+hako exec -t hako-4b514463 -- su - ubuntu         # second interactive shell
+hako exec hako-4b5 -- systemctl is-active docker  # a unique prefix of the name also works
+```
+
+`hako exec` starts a new process in the same VM. The process sees the same
+files, processes and services as the first session, and with `--systemd` it
+can use `systemctl`. Put the options (`-t`, `--cwd`, `--env`) before the
+sandbox name. Anything after the name is the command.
+
+- Changes made through `hako exec` are in the same rootfs. If the first
+  session has `--commit NAME`, they are saved with it.
+- The exit status of the command is the exit status of `hako exec`.
+- Ctrl-C, `kill`, and a closed output pipe (for example `| head`) reach the
+  whole process group of the command, as in a local terminal. If the
+  `hako exec` client dies, the group gets SIGHUP. Jobs started with `nohup`
+  or `setsid` keep running.
+- When the first `hako run` session ends, the VM stops. Every `hako exec`
+  session in it ends too.
+- Only the user who started the sandbox can connect to it.
+- A sandbox started by a hako version without `hako exec` cannot be entered.
+  Stop it and start it again.
+
 ## CLI
 
 ```bash
@@ -221,6 +249,7 @@ hako run --network -- ...                  # give this run a NAT interface
 hako run --commit NAME -- ...             # save the rootfs after the command exits 0 (any exit with -t)
 hako run --from NAME -- ...               # boot a clone of a commit
 hako ls | hako commit rm NAME             # list sandboxes and commits; remove a commit
+hako exec [-t] NAME -- <cmd...>           # run a command in a running sandbox (from `hako ls`)
 hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
 hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
 hako run -t -- /bin/bash                  # interactive shell inside the VM

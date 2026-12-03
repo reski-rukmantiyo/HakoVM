@@ -10,7 +10,7 @@ struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
-        subcommands: [Setup.self, Run.self, Ls.self, Bench.self, Pull.self, Commit.self, Mcp.self]
+        subcommands: [Setup.self, Run.self, Exec.self, Ls.self, Bench.self, Pull.self, Commit.self, Mcp.self]
     )
 }
 
