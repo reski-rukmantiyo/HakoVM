@@ -150,9 +150,136 @@ enum Env {
             if errno == EEXIST { throw HakoError("a commit named \(name) already exists; pick another name") }
             throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))")
         }
+        try writeCommitMeta(name, CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
+    }
+
+    static func writeCommitMeta(_ name: String, _ meta: CommitMeta) throws {
+        try CommitName.validate(name)
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        try enc.encode(CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
-            .write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)
+        try enc.encode(meta).write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)
+    }
+
+    /// Grows a commit's disk in place. The new image replaces the old one in one
+    /// rename, like `saveCommit`.
+    static func resizeCommit(_ name: String, toMiB mib: UInt64) throws -> (fromMiB: UInt64, toMiB: UInt64) {
+        var meta = try commitMeta(name)
+        let path = try commitPath(name)
+        let current = (try FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? meta.sizeInBytes
+        let bytes = mib * 1_048_576
+        guard bytes > current else { throw HakoError("\(name) is already \(current / 1_048_576) MiB; resize only grows") }
+        let tools = try requireE2fsTools()
+        let tmp = commitsDir.appending(path: ".\(name).\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try clone(path, to: tmp)
+        try grow(tmp, to: bytes, with: tools)
+        guard rename(tmp.path, path.path) == 0 else { throw HakoError("could not replace \(path.path): \(String(cString: strerror(errno)))") }
+        meta.sizeInBytes = bytes
+        try writeCommitMeta(name, meta)
+        return (current / 1_048_576, mib)
+    }
+
+    // MARK: Growing disks
+
+    /// e2fsprogs from Homebrew. The guest cannot grow hako disks: the framework's
+    /// formatter sets sparse_super2, which the kernel will not resize online.
+    struct E2fsTools { var e2fsck: String; var resize2fs: String }
+
+    /// Homebrew installs e2fsprogs keg-only, so its sbin is searched after PATH.
+    static let e2fsKegDirs = ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
+
+    static func e2fsTools() -> E2fsTools? {
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        for dir in path + e2fsKegDirs {
+            let t = E2fsTools(e2fsck: "\(dir)/e2fsck", resize2fs: "\(dir)/resize2fs")
+            if FileManager.default.isExecutableFile(atPath: t.e2fsck) && FileManager.default.isExecutableFile(atPath: t.resize2fs) { return t }
+        }
+        return nil
+    }
+
+    static func requireE2fsTools() throws -> E2fsTools {
+        guard let t = e2fsTools() else { throw HakoError("growing a disk needs e2fsprogs. Run `hako setup` or `brew install e2fsprogs`") }
+        return t
+    }
+
+    /// Non-system libraries a binary links, from `otool -L`.
+    static func linkedLibraries(_ exe: String) throws -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/otool")
+        p.arguments = ["-L", exe]
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = FileHandle.nullDevice
+        try p.run()
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { throw HakoError("growing a disk needs otool from the Xcode Command Line Tools: xcode-select --install") }
+        return text.split(separator: "\n").dropFirst().compactMap { line in
+            let path = line.trimmingCharacters(in: .whitespaces).components(separatedBy: " (").first ?? ""
+            return path.hasPrefix("/usr/lib/") || path.hasPrefix("/System/") || path.isEmpty ? nil : path
+        }
+    }
+
+    /// Extends an unmounted ext4 image file to `size` bytes and grows its filesystem to fill it.
+    ///
+    /// The image was written by a guest, so e2fsprogs parses hostile metadata. Each
+    /// tool runs under `sandbox-exec`, denied by default: it may read system
+    /// libraries, Homebrew and the image, write only the image, and is killed after
+    /// `deadline` seconds. Your files stay unreadable to an exploited tool.
+    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools, deadline: Double = 600) throws {
+        let h = try FileHandle(forWritingTo: disk)
+        try h.truncate(atOffset: size)
+        try h.close()
+        func sbString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        // The sandbox matches kernel paths (/private/tmp, not /tmp), which only realpath gives.
+        func realPath(_ p: String) throws -> String {
+            guard let r = Darwin.realpath(p, nil) else { throw HakoError("cannot resolve \(p): \(String(cString: strerror(errno)))") }
+            defer { free(r) }
+            return String(cString: r)
+        }
+        let real = try realPath(disk.path)
+        // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
+        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", real], [0, 1]), (tools.resize2fs, [real], [0])] {
+            let exe = try realPath(tool)
+            let roots = ["/opt/homebrew/", "/usr/local/", "/opt/local/", "/nix/store/"]
+            guard roots.contains(where: { exe.hasPrefix($0) }) else {
+                throw HakoError("\(exe) is not under a package manager prefix; install e2fsprogs with Homebrew")
+            }
+            // The tool's own package directory (…/Cellar/e2fsprogs/<version>) and each library it links.
+            // …/Cellar/e2fsprogs/<version> or /nix/store/<hash>-e2fsprogs; a shallower
+            // parent is a whole prefix (/opt/local, /usr/local), so use the tool's own directory.
+            let up2 = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent()
+            let keg = up2.pathComponents.count >= 4 ? up2.path : URL(fileURLWithPath: exe).deletingLastPathComponent().path
+            let libs = try linkedLibraries(exe).compactMap { try? realPath($0) }
+            let profile = """
+                (version 1)(deny default)
+                (allow process-exec (literal \(sbString(exe))))
+                (allow file-read* (literal "/") (subpath "/usr/lib") (subpath "/System") (subpath "/usr/share")
+                    (subpath "/private/var/db/timezone") (subpath \(sbString(keg)))
+                    \(libs.map { "(literal \(sbString($0)))" }.joined(separator: " "))
+                    (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (literal \(sbString(real))))
+                (allow file-read-metadata)
+                (allow file-write* (literal \(sbString(real))) (literal "/dev/null"))
+                (allow sysctl-read)
+                """
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            p.arguments = ["-p", profile, tool] + args
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = out
+            try p.run()
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.schedule(deadline: .now() + deadline)
+            timer.setEventHandler { kill(p.processIdentifier, SIGKILL) }
+            timer.resume()
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            timer.cancel()
+            if p.terminationReason == .uncaughtSignal {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) was killed (signal \(p.terminationStatus)) after at most \(Int(deadline)) s")
+            }
+            guard okCodes.contains(Int(p.terminationStatus)) else {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (exit \(p.terminationStatus)): \(text)")
+            }
+        }
     }
 
     static func removeCommit(_ name: String) throws {

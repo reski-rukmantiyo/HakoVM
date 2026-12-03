@@ -13,7 +13,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
     )
 }
 
@@ -37,7 +37,7 @@ struct CommonOptions: ParsableArguments {
     var image: String = Env.defaultImage
     @Option(name: .long, help: "Virtual CPUs") var cpus: Int = 2
     @Option(name: .long, help: "Memory in MiB") var memory: UInt64 = 1024
-    @Option(name: .long, help: "Rootfs size in MiB. The guest cannot use more host disk than this.") var fsSize: UInt64 = 2048
+    @Option(name: .long, help: "Rootfs size in MiB (default 2048). The guest cannot use more host disk than this. With --from, grows the commit's disk; shrinking is refused") var fsSize: UInt64?
     @Option(name: .long, help: "Share a host directory: host:guest, or host:guest:ro for read-only. Repeatable.") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
@@ -70,7 +70,7 @@ struct CommonOptions: ParsableArguments {
 
 /// One-time host setup: kernel, guest init, a base image.
 struct Setup: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Download the kernel and cache the base images")
+    static let configuration = CommandConfiguration(abstract: "Download the kernel, cache the base images, install e2fsprogs")
     @Flag(name: .long, help: "Download the kernel again even if it is present") var force = false
 
     func run() async throws {
@@ -97,8 +97,40 @@ struct Setup: AsyncParsableCommand {
             // Flatten the default image now so the first `hako run` does not pay for it.
             let spec = SandboxSpec()
             let img = try await store.get(reference: ImageRef.normalize(spec.image))
-            try await Env.snapshots(sizeInBytes: spec.fsSizeMiB * 1_048_576).unpack(img)
+            try await Env.snapshots(sizeInBytes: SandboxSpec.defaultFsSizeMiB * 1_048_576).unpack(img)
+            installE2fsprogs()
             print("Ready. Try: hako run -- uname -a")
+        }
+    }
+}
+
+extension Setup {
+    /// `--fs-size` with `--from` and `commit resize` grow disks on the host with
+    /// e2fsprogs. Everything else works without it, so a failure only warns.
+    func installE2fsprogs() {
+        if let t = Env.e2fsTools() {
+            print("e2fsprogs present at \(URL(fileURLWithPath: t.e2fsck).deletingLastPathComponent().path)")
+            return
+        }
+        // Not from `curl | sh`: Homebrew may update itself first and take minutes.
+        guard isatty(STDIN_FILENO) == 1 else {
+            print("Growing disks (--fs-size with --from, commit resize) needs e2fsprogs: brew install e2fsprogs")
+            return
+        }
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        guard let brew = (path + ["/opt/homebrew/bin", "/usr/local/bin"]).map({ "\($0)/brew" })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            warn("warning: Homebrew not found; skipping e2fsprogs. Growing disks (--fs-size with --from, commit resize) needs `brew install e2fsprogs`.")
+            return
+        }
+        print("Installing e2fsprogs with Homebrew...")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: brew)
+        p.arguments = ["install", "e2fsprogs"]
+        do { try p.run() } catch { warn("warning: could not run brew: \(error)"); return }
+        p.waitUntilExit()
+        if p.terminationStatus != 0 || Env.e2fsTools() == nil {
+            warn("warning: `brew install e2fsprogs` failed (exit \(p.terminationStatus)); growing disks will not work until it is installed")
         }
     }
 }
@@ -132,7 +164,7 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Forward hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered (control sequences included)") var raw = false
-    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw.") var tty = false
+    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw. Any exit that is not a timeout commits.") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func validate() throws {
@@ -142,13 +174,16 @@ struct Run: AsyncParsableCommand {
     }
 
     func run() async throws {
+        let term: Terminal? = tty ? try? Terminal.current : nil
+        let resetBox = UncheckedBox(term)
+        if tty { signal(SIGPIPE, SIG_IGN) }
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
         // VM lives in this process, so exiting destroys it.
         if let t = timeout {
             let grace = Double(t) + 30
             Task.detached {
                 try? await Task.sleep(for: .seconds(grace))
-                RawTerminal.restore()
+                resetBox.value?.tryReset()
                 warn("watchdog fired after \(Int(grace))s; exiting")
                 Darwin.exit(124)
             }
@@ -164,12 +199,15 @@ struct Run: AsyncParsableCommand {
                 throw HakoError("-t needs a terminal on stdin and stdout; use -i to forward piped input")
             }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
+            // Raw mode and signal forwarding start once the VM is up, so Ctrl-C
+            // still interrupts a slow pull, disk grow or systemd boot.
+            defer { term?.tryReset() }
             r = try await Sandbox.run(
                 spec: try opts.spec(),
                 request: ExecRequest(argv: argv, cwd: cwd, env: env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
-                stdin: forwardStdin && !tty ? HandleStream(handle: .standardInput) : nil,
-                terminal: tty ? try Terminal(descriptor: STDIN_FILENO) : nil,
+                stdin: forwardStdin || tty ? HandleStream(handle: .standardInput) : nil,
+                tty: term.map { t in { try t.setraw(); return try HostTerminal.ttyIO(t, forwardSignals: true) } },
                 maxOutput: maxOutput)
         } catch {
             r = .failure(String(describing: error), totalMs: Int(started.ms))
@@ -191,9 +229,69 @@ struct Run: AsyncParsableCommand {
     }
 }
 
+/// The host terminal as a guest pty.
+enum HostTerminal {
+    /// Window size changes follow SIGWINCH. With `forwardSignals`, SIGINT, SIGTERM
+    /// and SIGHUP go to the guest command instead of killing hako, so closing the
+    /// window still ends the run through a clean stop and can commit.
+    static func ttyIO(_ term: Terminal, forwardSignals: Bool) throws -> TtyIO {
+        let size = try term.size
+        let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+        let resizes = AsyncStream<Terminal.Size> { c in
+            let t = Task { for await _ in winch.signals { if let s = try? term.size { c.yield(s) } } }
+            c.onTermination = { _ in t.cancel(); winch.cancel() }
+        }
+        guard forwardSignals else { return TtyIO(size: size, resizes: resizes, signals: AsyncStream { $0.finish() }) }
+        let stop = AsyncSignalHandler.create(notify: [SIGINT, SIGTERM, SIGHUP])
+        let signals = AsyncStream<Int32> { c in
+            let t = Task { for await sig in stop.signals { c.yield(sig) } }
+            c.onTermination = { _ in
+                t.cancel(); stop.cancel()
+                for sig in [SIGINT, SIGTERM, SIGHUP] { signal(sig, SIG_DFL) }
+            }
+        }
+        return TtyIO(size: size, resizes: resizes, signals: signals)
+    }
+}
+
+/// One table of what is on disk: running `hako up` sandboxes and saved commits.
+struct Ls: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "List running sandboxes and saved commits")
+
+    func run() async throws {
+        try await cli {
+            func diskMiB(_ url: URL) -> UInt64 {
+                ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64 ?? 0) / 1_048_576
+            }
+            var rows = [["NAME", "STATUS", "IMAGE", "DISK", "CREATED"]]
+            for m in Holders.list() {
+                let disk = diskMiB(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
+                rows.append([m.name, "running", m.image, Self.size(disk), Self.date(m.started)])
+            }
+            for name in Env.commitNames() {
+                guard let m = try? Env.commitMeta(name) else { continue }
+                rows.append([name, "committed", m.image, Self.size(diskMiB(try Env.commitPath(name))), Self.date(m.created)])
+            }
+            let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+            for r in rows {
+                print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                    .trimmingCharacters(in: .whitespaces))
+            }
+        }
+    }
+
+    static func size(_ mib: UInt64) -> String {
+        mib >= 1024 && mib % 1024 == 0 ? "\(mib / 1024) GiB" : mib >= 1024 ? String(format: "%.1f GiB", Double(mib) / 1024) : "\(mib) MiB"
+    }
+    static func date(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: d)
+    }
+}
+
 /// Manage committed rootfs images.
 struct Commit: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "List, save or remove committed rootfs images", subcommands: [List.self, Save.self, Remove.self], defaultSubcommand: List.self)
+    static let configuration = CommandConfiguration(abstract: "List, save or remove committed rootfs images", subcommands: [List.self, Save.self, Remove.self, Resize.self], defaultSubcommand: List.self)
     struct Save: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "save", abstract: "Save the disk of a running `hako up` sandbox as a commit, without stopping it")
         @Argument(help: "Sandbox name") var sandbox: String
@@ -225,6 +323,22 @@ struct Commit: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "rm")
         @Argument var name: String
         func run() async throws { try await cli { try Env.removeCommit(name) } }
+    }
+    /// The guest cannot grow its root online: the framework formats ext4 with
+    /// sparse_super2, which the kernel's online resize rejects. So grow offline here.
+    struct Resize: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Grow a commit's disk (needs e2fsprogs; `hako setup` installs it)",
+            discussion: "Do not run while a sandbox that will commit to the same name is open: its commit replaces the result.")
+        @Argument var name: String
+        @Option(name: .long, help: "New disk size in MiB") var size: UInt64
+        func run() async throws {
+            try await cli {
+                guard SandboxSpec.fsSizeRange.contains(size) else { throw HakoError("--size must be between 64 and \(SandboxSpec.fsSizeRange.upperBound) MiB") }
+                let r = try Env.resizeCommit(name, toMiB: size)
+                print("\(name): \(r.fromMiB) MiB -> \(r.toMiB) MiB")
+            }
+        }
     }
 }
 
