@@ -5,7 +5,7 @@ hako is three layers. Two of them are Apple's.
 ```
 ┌──────────────────────────────────────────────┐
 │ hako (this repo, Swift)                       │
-│   CLI · bench · (soon) pool · socket API     │
+│   CLI · MCP server · sessions · share guard  │
 ├──────────────────────────────────────────────┤
 │ Containerization framework (Apple, Swift)    │
 │   ContainerManager · LinuxContainer · exec   │
@@ -17,7 +17,8 @@ hako is three layers. Two of them are Apple's.
           │ boots
           ▼
 ┌──────────────────────────────────────────────┐
-│ Guest: Linux 6.12 (Kata config)              │
+│ Guest: Linux 6.18 (Apple Containerization    │
+│        kernel config)                        │
 │   /sbin/vminitd (Apple, static Swift)        │
 │     gRPC over vsock: exec, signals, stdio    │
 │   rootfs: OCI image flattened to ext4        │
@@ -59,29 +60,25 @@ sequenceDiagram
    init process, which in hako is a placeholder `sleep infinity`.
 6. `exec()` calls spawn processes through that same gRPC channel. Stdout and
    stderr stream back over vsock; exit status is returned by `wait()`.
-7. Once the guest is up (and systemd is ready, with `--systemd`), `hako run`
-   listens on `containers/<id>/control.sock`. `hako exec` connects, passes its
-   own stdin, stdout and stderr file descriptors with SCM_RIGHTS, and sends one
-   JSON request. The `hako run` process calls `exec()` with those descriptors,
-   so guest output goes straight to the client's terminal or pipe. The client
-   then sends `resize` and `signal N` lines and reads one `{"exit": N}` reply.
 
 ## Host filesystem layout
 
 ```
 ~/.hako/
-  kernel/vmlinux-arm64      # from `hako setup` (Apple Containerization config, Linux 6.12)
+  kernel/vmlinux-arm64      # from `hako setup` (Apple Containerization config, Linux 6.18)
   store/
     content/                # OCI blobs
     initfs.ext4             # Apple's vminit guest image, flattened
-    containers/<id>/        # one dir per live run: rootfs.ext4 clone, pid, meta.json, bootlog, control.sock
-  rootfs/<digest>-<MiB>.ext4  # one flattened base per image; runs clone it
+    containers/<id>/        # one dir per live run: rootfs.ext4 clone, pid, bootlog
+  snapshots/<MiB>/            # one flattened base per image and disk size; runs clone it
   commits/NAME.ext4 + .json   # saved rootfs images from --commit
+  run/NAME.sock + .json       # one socket per `hako up` sandbox
+  quarantine/<time>-<id>/     # what the share guard replaced
 ```
 
 ```mermaid
 flowchart LR
-    OCI["OCI image layers<br/>store/content"] -->|"flatten once"| BASE["rootfs/&lt;digest&gt;.ext4"]
+    OCI["OCI image layers<br/>store/content"] -->|"flatten once"| BASE["snapshots/BASE["rootfs/&lt;digest&gt;.ext4"]lt;MiBBASE["rootfs/&lt;digest&gt;.ext4"]gt;/BASE["rootfs/&lt;digest&gt;.ext4"]lt;digestBASE["rootfs/&lt;digest&gt;.ext4"]gt;"]
     BASE -->|"clonefile"| R1["containers/run-1/rootfs.ext4"]
     BASE -->|"clonefile"| R2["containers/run-2/rootfs.ext4"]
     R1 -->|"--commit deps"| C1["commits/deps.ext4"]
