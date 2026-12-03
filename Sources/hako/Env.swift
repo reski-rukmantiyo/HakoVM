@@ -143,9 +143,76 @@ enum Env {
         defer { try? fm.removeItem(at: tmp) }
         try clone(rootfs, to: tmp)
         guard rename(tmp.path, dest.path) == 0 else { throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))") }
+        try writeCommitMeta(name, CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
+    }
+
+    static func writeCommitMeta(_ name: String, _ meta: CommitMeta) throws {
+        try CommitName.validate(name)
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        try enc.encode(CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
-            .write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)
+        try enc.encode(meta).write(to: commitsDir.appending(path: "\(name).json"), options: .atomic)
+    }
+
+    /// Grows a commit's disk in place. The new image replaces the old one in one
+    /// rename, like `saveCommit`.
+    static func resizeCommit(_ name: String, toMiB mib: UInt64) throws -> (fromMiB: UInt64, toMiB: UInt64) {
+        var meta = try commitMeta(name)
+        let path = try commitPath(name)
+        let current = (try FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? meta.sizeInBytes
+        let bytes = mib * 1_048_576
+        guard bytes > current else { throw HakoError("\(name) is already \(current / 1_048_576) MiB; resize only grows") }
+        let tools = try requireE2fsTools()
+        let tmp = commitsDir.appending(path: ".\(name).\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try clone(path, to: tmp)
+        try grow(tmp, to: bytes, with: tools)
+        guard rename(tmp.path, path.path) == 0 else { throw HakoError("could not replace \(path.path): \(String(cString: strerror(errno)))") }
+        meta.sizeInBytes = bytes
+        try writeCommitMeta(name, meta)
+        return (current / 1_048_576, mib)
+    }
+
+    // MARK: Growing disks
+
+    /// e2fsprogs from Homebrew. The guest cannot grow hako disks: the framework's
+    /// formatter sets sparse_super2, which the kernel will not resize online.
+    struct E2fsTools { var e2fsck: String; var resize2fs: String }
+
+    /// Homebrew installs e2fsprogs keg-only, so its sbin is searched after PATH.
+    static let e2fsKegDirs = ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
+
+    static func e2fsTools() -> E2fsTools? {
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        for dir in path + e2fsKegDirs {
+            let t = E2fsTools(e2fsck: "\(dir)/e2fsck", resize2fs: "\(dir)/resize2fs")
+            if FileManager.default.isExecutableFile(atPath: t.e2fsck) && FileManager.default.isExecutableFile(atPath: t.resize2fs) { return t }
+        }
+        return nil
+    }
+
+    static func requireE2fsTools() throws -> E2fsTools {
+        guard let t = e2fsTools() else { throw HakoError("growing a disk needs e2fsprogs. Run `hako setup` or `brew install e2fsprogs`") }
+        return t
+    }
+
+    /// Extends an unmounted ext4 image file to `size` bytes and grows its filesystem to fill it.
+    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools) throws {
+        let h = try FileHandle(forWritingTo: disk)
+        try h.truncate(atOffset: size)
+        try h.close()
+        // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
+        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", disk.path], [0, 1]), (tools.resize2fs, [disk.path], [0])] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = args
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = out
+            try p.run()
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            guard okCodes.contains(Int(p.terminationStatus)) else {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (exit \(p.terminationStatus)): \(text)")
+            }
+        }
     }
 
     static func removeCommit(_ name: String) throws {

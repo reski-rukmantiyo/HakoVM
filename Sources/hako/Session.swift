@@ -12,10 +12,16 @@ struct SandboxSpec: Sendable, Codable {
     var from: String? = nil
     var cpus: Int = 2
     var memoryMiB: UInt64 = 1024
-    var fsSizeMiB: UInt64 = 2048
+    /// nil: 2048 MiB for an image, the commit's own size with `from`. With `from`, a
+    /// larger value grows the clone on the host before boot.
+    var fsSizeMiB: UInt64? = nil
     var mounts: [MountSpec] = []
     var network = false
     var lean = false
+    /// All capabilities, no masked or read-only /proc paths. The VM stays the boundary.
+    var privileged = false
+    /// Boot /sbin/init as the guest's main process. Implies `privileged`.
+    var systemd = false
     var kernelArgs: [String] = []
     var kernel: String? = nil
     var verbose = false
@@ -25,6 +31,9 @@ struct SandboxSpec: Sendable, Codable {
     /// Fetch the image from its registry when it is not in the local store.
     var allowPull = true
 
+    static let defaultFsSizeMiB: UInt64 = 2048
+    var allCapabilities: Bool { privileged || systemd }
+
     static let cpuRange = 1...max(1, ProcessInfo.processInfo.activeProcessorCount)
     static let memoryRange: ClosedRange<UInt64> = 64...UInt64(max(64, ProcessInfo.processInfo.physicalMemory / 1_048_576))
     static let fsSizeRange: ClosedRange<UInt64> = 64...1_048_576
@@ -32,7 +41,9 @@ struct SandboxSpec: Sendable, Codable {
     func validate() throws {
         guard Self.cpuRange.contains(cpus) else { throw HakoError("--cpus must be between 1 and \(Self.cpuRange.upperBound)") }
         guard Self.memoryRange.contains(memoryMiB) else { throw HakoError("--memory must be between 64 and \(Self.memoryRange.upperBound) MiB") }
-        guard Self.fsSizeRange.contains(fsSizeMiB) else { throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB") }
+        if let fsSizeMiB, !Self.fsSizeRange.contains(fsSizeMiB) {
+            throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB")
+        }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
     }
@@ -119,11 +130,16 @@ actor Session {
 
         if let from = spec.from {
             let meta = try Env.commitMeta(from)
-            ref = meta.image; size = meta.sizeInBytes
+            ref = meta.image; size = spec.fsSizeMiB.map { $0 * 1_048_576 } ?? meta.sizeInBytes
+            guard size >= meta.sizeInBytes else {
+                throw HakoError("--fs-size \(size / 1_048_576) MiB is smaller than commit \(from) (\(meta.sizeInBytes / 1_048_576) MiB); shrinking is not supported")
+            }
+            let tools = size > meta.sizeInBytes ? try Env.requireE2fsTools() : nil
             img = try await Env.image(ref, pull: false, store: mgr.imageStore)
             try Env.clone(try Env.commitPath(from), to: runfs)
+            if let tools { try Env.grow(runfs, to: size, with: tools) }
         } else {
-            ref = ImageRef.normalize(spec.image); size = spec.fsSizeMiB * 1_048_576
+            ref = ImageRef.normalize(spec.image); size = (spec.fsSizeMiB ?? SandboxSpec.defaultFsSizeMiB) * 1_048_576
             img = try await Env.image(ref, pull: spec.allowPull, store: mgr.imageStore)
             let snaps = try Env.snapshots(sizeInBytes: size)
             try await snaps.unpack(img)
@@ -138,7 +154,13 @@ actor Session {
         let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
             cfg.cpus = spec.cpus
             cfg.memoryInBytes = spec.memoryMiB * 1_048_576
-            cfg.process.arguments = ["/bin/sh", "-c", "exec sleep infinity"]
+            cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
+            if spec.systemd {
+                cfg.process.environmentVariables.append("container=hako")
+                for dir in ["/run", "/run/lock", "/tmp"] {
+                    cfg.mounts.append(.any(type: "tmpfs", source: "tmpfs", destination: dir, options: ["nosuid", "nodev", "mode=1777"]))
+                }
+            }
             if spec.lean {
                 cfg.mounts = [
                     .any(type: "proc", source: "proc", destination: "/proc"),
@@ -146,6 +168,11 @@ actor Session {
                     .any(type: "devpts", source: "devpts", destination: "/dev/pts", options: ["nosuid", "noexec", "newinstance", "gid=5", "mode=0620", "ptmxmode=0666"]),
                     .any(type: "tmpfs", source: "tmpfs", destination: "/dev/shm", options: ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
                 ]
+                cfg.maskedPaths = []
+                cfg.readonlyPaths = []
+            }
+            if spec.allCapabilities {
+                cfg.process.capabilities = .allCapabilities
                 cfg.maskedPaths = []
                 cfg.readonlyPaths = []
             }
@@ -170,8 +197,21 @@ actor Session {
         // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
         let vm = try? await container.withVirtualMachineInstance { $0 }
         keepDir = true
-        return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                       container: container, runfs: runfs, vm: vm, guards: guards)
+        let session = Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
+                              container: container, runfs: runfs, vm: vm, guards: guards)
+        if spec.systemd {
+            do { try await session.waitForSystemd() } catch { _ = try? await session.stop(hurry: true); throw error }
+        }
+        return session
+    }
+
+    /// Waits up to 30 s for systemd to settle, so the first command sees running services.
+    private func waitForSystemd() async throws {
+        trace("waiting for systemd")
+        let script = "command -v systemctl >/dev/null || exit 127; until [ -S /run/systemd/private ]; do sleep 0.05; done; systemctl is-system-running --wait >/dev/null 2>&1; exit 0"
+        let o = try await exec(ExecRequest(argv: ["/bin/sh", "-c", script], timeout: 30), stdout: DiscardWriter(), stderr: DiscardWriter())
+        if o.exit == 127 { throw HakoError("--systemd: the image has no systemctl; install systemd and systemd-sysv first") }
+        trace("systemd ready exit=\(o.exit)")
     }
 
     /// How long the sandbox has had no command running, or nil while one runs.
@@ -195,10 +235,12 @@ actor Session {
         lastUsed = .now
         defer { running -= 1; lastUsed = .now }
         let t = Clock()
+        let allCaps = spec.allCapabilities
         let proc = try await container.exec("x\(seq)") { p in
             p.arguments = req.argv
             p.workingDirectory = req.cwd
             p.environmentVariables += req.env
+            if allCaps { p.capabilities = .allCapabilities }
             p.stdin = stdin
             p.stdout = stdout
             p.stderr = stderr

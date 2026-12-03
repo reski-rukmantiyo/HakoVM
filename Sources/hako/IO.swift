@@ -10,6 +10,11 @@ final class BufferWriter: Writer, @unchecked Sendable {
     func close() throws {}
 }
 
+final class DiscardWriter: Writer, @unchecked Sendable {
+    func write(_ data: Data) throws {}
+    func close() throws {}
+}
+
 /// Streams process output to a host file handle. When the handle is a terminal
 /// the bytes pass through `TerminalFilter` first, unless `raw` is set.
 final class HandleWriter: Writer, @unchecked Sendable {
