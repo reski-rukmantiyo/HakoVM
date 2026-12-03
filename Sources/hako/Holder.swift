@@ -1,5 +1,6 @@
 import ArgumentParser
 import Containerization
+import ContainerizationOS
 import Darwin
 import Foundation
 import HakoCore
@@ -83,10 +84,14 @@ enum Holders {
     }
 
     /// Sends one request and returns the final reply, handing stream frames to `onFrame`.
-    static func request(_ name: String, _ req: [String: Any], onFrame: (String, Data) -> Void = { _, _ in }) throws -> [String: Any] {
+    /// `onSent` gets the connection's writer once the request is out, for lines that follow it.
+    static func request(_ name: String, _ req: [String: Any], onSent: (LineWriter) -> Void = { _ in },
+                        onFrame: (String, Data) -> Void = { _, _ in }) throws -> [String: Any] {
         let fd = try connect(name)
         defer { close(fd) }
-        guard LineWriter(fd: fd).send(req) else { throw HakoError("sandbox \(name) closed the connection") }
+        let writer = LineWriter(fd: fd)
+        guard writer.send(req) else { throw HakoError("sandbox \(name) closed the connection") }
+        onSent(writer)
         var pending = Data()
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
@@ -280,18 +285,42 @@ actor Holder {
                 let argv = try a.strings("argv", max: 4096)
                 let request = ExecRequest(argv: argv, cwd: try a.string("cwd") ?? "/", env: try a.strings("env", max: 1024),
                                           timeout: try a.int("timeout", in: 1...86_400))
-                let stdin = try a.string("stdin").flatMap { Data(base64Encoded: $0) }.map { DataStream(data: $0) }
+                // With a tty, the client follows the request with lines carrying
+                // keystrokes ({"stdin": base64}, {"eof": true}) and window sizes ({"resize": [cols, rows]}).
+                var tty: TtyIO? = nil
+                var input: AsyncStream<Data>.Continuation? = nil, sizes: AsyncStream<Terminal.Size>.Continuation? = nil
+                var stdin: (any ReaderStream)? = try a.string("stdin").flatMap { Data(base64Encoded: $0) }.map { DataStream(data: $0) }
+                if try a.bool("tty") ?? false {
+                    let (inStream, inC) = AsyncStream<Data>.makeStream()
+                    let (sizeStream, sizeC) = AsyncStream<Terminal.Size>.makeStream()
+                    input = inC; sizes = sizeC
+                    stdin = ChannelStream(data: inStream)
+                    let size = Terminal.Size(width: UInt16(try a.int("cols", in: 1...65535) ?? 80), height: UInt16(try a.int("rows", in: 1...65535) ?? 24))
+                    tty = TtyIO(size: size, resizes: sizeStream, signals: AsyncStream { $0.finish() })
+                }
                 let session = self.session
-                let box = UncheckedBox(stdin)
+                let box = UncheckedBox((stdin, tty))
                 // If the client disconnects (Ctrl-C), stop the command.
-                let work = Task { try await session.exec(request, stdout: FrameWriter(out, stream: "stdout"), stderr: FrameWriter(out, stream: "stderr"), stdin: box.value) }
-                let watch = Task { [iterator] in
+                let work = Task {
+                    try await session.exec(request, stdout: FrameWriter(out, stream: "stdout"), stderr: FrameWriter(out, stream: "stderr"),
+                                           stdin: box.value.0, tty: box.value.1)
+                }
+                let watch = Task { [iterator, input, sizes] in
                     var it = iterator
-                    while await it.next() != nil {}
+                    while let line = await it.next() {
+                        guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+                        if let b64 = o["stdin"] as? String, let d = Data(base64Encoded: b64) { input?.yield(d) }
+                        if o["eof"] as? Bool == true { input?.finish() }
+                        if let wh = o["resize"] as? [Int], wh.count == 2, (1...65535).contains(wh[0]), (1...65535).contains(wh[1]) {
+                            sizes?.yield(Terminal.Size(width: UInt16(wh[0]), height: UInt16(wh[1])))
+                        }
+                    }
+                    input?.finish(); sizes?.finish()
                     work.cancel()
                 }
                 let o = try await work.value
                 watch.cancel()
+                input?.finish(); sizes?.finish()
                 var reply: [String: Any] = ["exit": Int(o.exit), "timedOut": o.timedOut, "ms": o.ms]
                 if await session.dead { reply["error"] = "the sandbox stopped answering and was destroyed" }
                 out.send(reply)
@@ -334,21 +363,39 @@ struct Exec: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Send hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered") var raw = false
+    @Flag(name: [.customShort("t"), .long], help: "Attach this terminal to the command (interactive shell)") var tty = false
     @Argument(parsing: .postTerminator, help: "The command, after --") var command: [String] = []
 
+    func validate() throws {
+        if tty && (json || forwardStdin) { throw ValidationError("--tty cannot be combined with --json or --stdin") }
+        if tty && isatty(STDIN_FILENO) == 0 { throw ValidationError("--tty needs an interactive terminal on stdin") }
+    }
+
     func run() async throws {
-        let argv = command
+        let argv = command.isEmpty && tty ? ["/bin/sh"] : command
         let t = Clock()
         var r = RunResult(exit: 0)
         let out = BufferWriter(limit: max(0, maxOutput)), err = BufferWriter(limit: max(0, maxOutput))
         do {
             guard !argv.isEmpty else { throw HakoError("no command given. Usage: hako exec \(name) -- <command>") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
-            var req: [String: Any] = ["op": "exec", "argv": argv, "cwd": cwd, "env": env]
+            var req: [String: Any] = ["op": "exec", "argv": argv, "cwd": cwd, "env": (tty ? [HostTerminal.termEnv] : []) + env]
             if let timeout { req["timeout"] = timeout }
             if forwardStdin { req["stdin"] = FileHandle.standardInput.readDataToEndOfFile().base64EncodedString() }
-            let so = HandleWriter(.standardOutput, raw: raw), se = HandleWriter(.standardError, raw: raw)
-            let reply = try Holders.request(name, req) { stream, data in
+            let term: Terminal? = tty ? try Terminal.current : nil
+            if let term {
+                let size = try term.size
+                req["tty"] = true
+                // A pty with no window reports 0x0; the holder then uses 80x24.
+                if size.width > 0 && size.height > 0 { req["cols"] = Int(size.width); req["rows"] = Int(size.height) }
+                try term.setraw()
+            }
+            defer { term?.tryReset() }
+            let so = HandleWriter(.standardOutput, raw: raw || tty), se = HandleWriter(.standardError, raw: raw)
+            let reply = try Holders.request(name, req, onSent: { w in
+                guard let term else { return }
+                Exec.pumpTerminal(term, to: w)
+            }) { stream, data in
                 if json { try? (stream == "stdout" ? out : err).write(data) } else { try? (stream == "stdout" ? so : se).write(data) }
             }
             r.exit = Int32(reply["exit"] as? Int ?? 125)
@@ -368,6 +415,29 @@ struct Exec: AsyncParsableCommand {
             if r.timedOut { warn("the command was killed at its \(timeout ?? 0) s timeout") }
         }
         if r.exit != 0 { throw ExitCode(r.exit) }
+    }
+}
+
+extension Exec {
+    /// Sends keystrokes and window sizes to the holder until stdin closes.
+    /// Hangup or termination of this process closes the socket, which stops the command.
+    static func pumpTerminal(_ term: Terminal, to w: LineWriter) {
+        let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+        Task {
+            for await _ in winch.signals {
+                if let s = try? term.size, s.width > 0, s.height > 0 { w.send(["resize": [Int(s.width), Int(s.height)]]) }
+            }
+        }
+        let reader = Thread {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = read(STDIN_FILENO, &buf, buf.count)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { w.send(["eof": true]); return }
+                guard w.send(["stdin": Data(buf[0..<n]).base64EncodedString()]) else { return }
+            }
+        }
+        reader.start()
     }
 }
 

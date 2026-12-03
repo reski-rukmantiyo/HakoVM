@@ -45,6 +45,12 @@ struct DataStream: ReaderStream {
     }
 }
 
+/// Feeds an async stream to a guest process as its standard input.
+struct ChannelStream: ReaderStream {
+    let data: AsyncStream<Data>
+    func stream() -> AsyncStream<Data> { data }
+}
+
 /// Feeds a host file handle to a guest process as its standard input.
 struct HandleStream: ReaderStream {
     let handle: FileHandle

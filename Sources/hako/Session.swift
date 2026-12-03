@@ -1,6 +1,7 @@
 import Containerization
 import ContainerizationError
 import ContainerizationOCI
+import ContainerizationOS
 import Darwin
 import Foundation
 import HakoCore
@@ -55,6 +56,14 @@ struct ExecRequest: Sendable {
     var env: [String] = []
     /// Seconds. nil waits for as long as the command runs.
     var timeout: Int? = nil
+}
+
+/// A pseudo-terminal for one command. The command's output arrives on stdout
+/// only; `resizes` and `signals` are passed on to it while it runs.
+struct TtyIO: Sendable {
+    var size: Terminal.Size
+    var resizes: AsyncStream<Terminal.Size>
+    var signals: AsyncStream<Int32>
 }
 
 struct ExecOutcome: Sendable {
@@ -228,14 +237,14 @@ actor Session {
     /// Runs one command in the VM. Output goes to the given writers as it arrives.
     /// A command that outlives its timeout is killed and reported with exit 124;
     /// if the guest no longer answers, the whole VM is stopped.
-    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil) async throws -> ExecOutcome {
+    func exec(_ req: ExecRequest, stdout: any Writer, stderr: any Writer, stdin: (any ReaderStream)? = nil, tty: TtyIO? = nil) async throws -> ExecOutcome {
         guard !stopped, !dead else { throw HakoError("sandbox \(id) is no longer running") }
         guard !req.argv.isEmpty else { throw HakoError("no command given") }
         seq += 1; running += 1
         lastUsed = .now
         defer { running -= 1; lastUsed = .now }
         let t = Clock()
-        let allCaps = spec.allCapabilities
+        let allCaps = spec.allCapabilities, isTty = tty != nil
         let proc = try await container.exec("x\(seq)") { p in
             p.arguments = req.argv
             p.workingDirectory = req.cwd
@@ -243,9 +252,18 @@ actor Session {
             if allCaps { p.capabilities = .allCapabilities }
             p.stdin = stdin
             p.stdout = stdout
-            p.stderr = stderr
+            if isTty { p.terminal = true } else { p.stderr = stderr }
         }
         try await proc.start()
+        var ttyTasks: [Task<Void, Never>] = []
+        if let tty {
+            try? await proc.resize(to: tty.size)
+            ttyTasks = [
+                Task { for await s in tty.resizes { try? await proc.resize(to: s) } },
+                Task { for await sig in tty.signals { try? await proc.kill(Signal(rawValue: sig)) } },
+            ]
+        }
+        defer { ttyTasks.forEach { $0.cancel() } }
         // The agent-side timeout is unreliable when the guest is starved (fork
         // bomb), so enforce the deadline on the host as well.
         let timeout = req.timeout

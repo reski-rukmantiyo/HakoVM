@@ -36,7 +36,7 @@ enum Sandbox {
     /// result, at most `maxOutput` bytes per stream.
     static func run(
         spec: SandboxSpec, request: ExecRequest, commit: String? = nil, overwriteCommit: Bool = true,
-        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, maxOutput: Int = defaultMaxOutput
+        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, tty: TtyIO? = nil, maxOutput: Int = defaultMaxOutput
     ) async throws -> RunResult {
         let total = Clock()
         if let commit { try CommitName.validate(commit) }
@@ -47,9 +47,9 @@ enum Sandbox {
         do {
             outcome = try await session.exec(
                 request,
-                stdout: stream ? HandleWriter(.standardOutput, raw: raw) : out,
+                stdout: stream ? HandleWriter(.standardOutput, raw: raw || tty != nil) : out,
                 stderr: stream ? HandleWriter(.standardError, raw: raw) : err,
-                stdin: stdin)
+                stdin: stdin, tty: tty)
         } catch {
             result.exit = 125
             result.error = String(describing: error)
@@ -59,7 +59,9 @@ enum Sandbox {
             result.timedOut = o.timedOut
             if o.cancelled { result.error = "cancelled" }
         }
-        let clean = outcome.map { $0.exit == 0 && !$0.timedOut && !$0.cancelled } ?? false
+        // An interactive shell exits with its last command's status, not the
+        // session's, so with a tty any exit that was not a timeout commits.
+        let clean = outcome.map { ($0.exit == 0 || tty != nil) && !$0.timedOut && !$0.cancelled } ?? false
         if commit != nil && !clean && result.error == nil {
             result.error = "command exited \(result.exit); not committing"
         }

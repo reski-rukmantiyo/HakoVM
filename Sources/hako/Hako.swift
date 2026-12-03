@@ -1,6 +1,7 @@
 import ArgumentParser
 import Containerization
 import ContainerizationOCI
+import ContainerizationOS
 import CryptoKit
 import Foundation
 import HakoCore
@@ -158,7 +159,13 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Forward hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered (control sequences included)") var raw = false
+    @Flag(name: [.customShort("t"), .long], help: "Attach this terminal to the command (interactive shell). Any exit that is not a timeout commits") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
+
+    func validate() throws {
+        if tty && json { throw ValidationError("--tty and --json cannot be combined") }
+        if tty && isatty(STDIN_FILENO) == 0 { throw ValidationError("--tty needs an interactive terminal on stdin") }
+    }
 
     func run() async throws {
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
@@ -178,11 +185,15 @@ struct Run: AsyncParsableCommand {
             guard maxOutput >= 0 else { throw HakoError("--max-output must not be negative") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
+            let term: Terminal? = tty ? try Terminal.current : nil
+            try term?.setraw()
+            defer { term?.tryReset() }
             r = try await Sandbox.run(
                 spec: try opts.spec(),
-                request: ExecRequest(argv: argv, cwd: cwd, env: env, timeout: timeout),
+                request: ExecRequest(argv: argv, cwd: cwd, env: (tty ? [HostTerminal.termEnv] : []) + env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
-                stdin: forwardStdin ? HandleStream(handle: .standardInput) : nil,
+                stdin: forwardStdin || tty ? HandleStream(handle: .standardInput) : nil,
+                tty: try term.map { try HostTerminal.ttyIO($0, forwardSignals: true) },
                 maxOutput: maxOutput)
         } catch {
             r = .failure(String(describing: error), totalMs: Int(started.ms))
@@ -201,6 +212,30 @@ struct Run: AsyncParsableCommand {
             if let c = r.committed { warn("committed \(c)") }
         }
         if r.exit != 0 { throw ExitCode(r.exit) }
+    }
+}
+
+/// The host terminal as a guest pty.
+enum HostTerminal {
+    static var termEnv: String { "TERM=\(ProcessInfo.processInfo.environment["TERM"] ?? "xterm")" }
+
+    /// Window size changes follow SIGWINCH. With `forwardSignals`, SIGINT, SIGTERM
+    /// and SIGHUP go to the guest command instead of killing hako, so closing the
+    /// window still ends the run through a clean stop and can commit.
+    static func ttyIO(_ term: Terminal, forwardSignals: Bool) throws -> TtyIO {
+        let size = try term.size
+        let winch = AsyncSignalHandler.create(notify: [SIGWINCH])
+        let resizes = AsyncStream<Terminal.Size> { c in
+            let t = Task { for await _ in winch.signals { if let s = try? term.size { c.yield(s) } } }
+            c.onTermination = { _ in t.cancel(); winch.cancel() }
+        }
+        guard forwardSignals else { return TtyIO(size: size, resizes: resizes, signals: AsyncStream { $0.finish() }) }
+        let stop = AsyncSignalHandler.create(notify: [SIGINT, SIGTERM, SIGHUP])
+        let signals = AsyncStream<Int32> { c in
+            let t = Task { for await sig in stop.signals { c.yield(sig) } }
+            c.onTermination = { _ in t.cancel(); stop.cancel() }
+        }
+        return TtyIO(size: size, resizes: resizes, signals: signals)
     }
 }
 
