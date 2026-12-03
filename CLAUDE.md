@@ -14,7 +14,7 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Guard.swift             # ShareGuard (snapshot/restore protected paths), SymlinkQuarantine
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
 Sources/hako/
-  Hako.swift              # ArgumentParser CLI: setup, run, pull, commit, bench, gc, info; CommonOptions
+  Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions; HostTerminal
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
@@ -62,6 +62,22 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - `hako setup` downloads `vmlinux-arm64` from this repo's `kernel-6.12`
   release (the tag is historical: the kernel inside reports 6.18.5) and
   verifies `Env.kernelSHA256`.
+- `--fs-size` with `--from` grows the cloned disk on the host before boot, and
+  `hako commit resize` grows a commit in place (`Env.grow`: truncate,
+  `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs; `Env.e2fsTools` is the
+  one lookup). Both refuse to shrink. The guest cannot do it: the framework's
+  ext4 formatter sets `sparse_super2`, which the kernel will not resize online.
+  `hako setup` runs `brew install e2fsprogs` when missing and only warns on failure.
+- `--privileged` gives all capabilities and drops masked/read-only paths;
+  `--systemd` also boots `/sbin/init` and `Session.start` waits for
+  `systemctl is-system-running` before returning. Both live in `SandboxSpec`.
+- `-t` passes a `TtyIO` (size, resizes, signals) to `Session.exec`; the guest
+  pty merges stderr into stdout. `run -t` forwards SIGINT/SIGTERM/SIGHUP to the
+  guest so a closed window still commits; with a tty any non-timeout exit
+  commits. `exec -t` sends `{"stdin"}`, `{"eof"}` and `{"resize"}` lines after
+  the request on the holder socket; a dropped client cancels the command.
+- Each guest exec has its own PID namespace: `ps` in one `hako exec` does not
+  show processes of another. Test cross-exec liveness with a file, not `ps`.
 - hako's own failures exit 125 through the `cli {}` wrapper; a timeout is 124.
   `--json` must print exactly one JSON object on every path.
 - Teardown is deadline-bounded (`withDeadline`, `shielded` in IO.swift). A
