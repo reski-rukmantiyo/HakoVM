@@ -30,8 +30,12 @@ for cid,port in [(2,1024),(2,8080),(1,1024),(3,1024)]:
   check "G3 no host vsock service answers the guest" '! echo "$out" | grep -q CONNECTED' "$out"
 else echo "SKIP  G3 (no py-deps commit)"; fi
 
-out=$($B run --lean -- /bin/sh -c 'wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; ls /sys/class/net | grep -c "^eth"' 2>&1)
-check "G2 no network interface unless --network" '! echo "$out" | grep -q REACHED && echo "$out" | tail -1 | grep -qx 0' "$out"
+# Lean guests have no /sys, so interfaces are read from /proc/net/dev. The run
+# with --network is the positive control: the same count must see eth0 there.
+nics='tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | grep -c "^eth"'
+out=$($B run --lean -- /bin/sh -c "wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; $nics" 2>/dev/null)
+ctl=$($B run --lean --network -- /bin/sh -c "$nics" 2>/dev/null)
+check "G2 no network interface unless --network" '! echo "$out" | grep -q REACHED && [ "$(echo "$out" | tail -1)" = 0 ] && [ "$ctl" = 1 ]' "without: $out | with --network: $ctl"
 
 # --- shared directories -------------------------------------------------------
 $B run --lean --mount "$RT/share:/work" -- /bin/sh -c "ln -s /etc/passwd /work/a; ln -s ../outside.txt /work/b; ln -s ../not-yet.txt /work/c; ln -s $RT/not-yet-abs.txt /work/d; echo x > /work/f; ln -s f /work/ok" 2>/dev/null
@@ -61,7 +65,7 @@ out=$($B run --lean --fs-size 256 -- /bin/sh -c 'dd if=/dev/zero of=/big bs=1M c
 check "G5 the guest disk is capped" 'echo "$out" | grep -qi "no space"' "$out"
 
 s=$(date +%s); out=$($B run --lean --timeout 4 --json -- /bin/sh -c 'f(){ f|f& }; f; while true; do :; done'); e=$(date +%s)
-check "G6 a fork bomb is stopped at the timeout and reported as one" '[ $((e-s)) -le 12 ] && echo "$out" | grep -q "\"timedOut\":true"' "$((e-s)) s"
+check "G6 a fork bomb is stopped at the timeout and reported as one" '[ $((e-s)) -le 12 ] && echo "$out" | grep -q "\"timedOut\":true"' "$((e-s)) s :: $(echo "$out" | cut -c1-300)"
 
 if have_py; then
   $B run --lean --memory 256 --from py-deps -- python3 -c 'bytearray(2*1024**3)' >/dev/null 2>&1; rc=$?
@@ -71,12 +75,26 @@ else echo "SKIP  G7 (no py-deps commit)"; fi
 rss=$( { /usr/bin/time -l $B run --lean --json -- /bin/sh -c 'yes | head -c 300000000' > "$RT/big.json"; } 2>&1 | awk '/maximum resident set size/{print int($1/1048576)}')
 check "G12 300 MB of guest output is cut short and does not grow the host process" 'grep -q "\"stdoutTruncated\":true" "$RT/big.json" && [ "${rss:-999}" -lt 200 ]' "peak RSS ${rss} MB"
 
+$B run --lean --mount "$P:$P" --cwd "$P" -- /bin/sh -c "mkdir -p sub/.git/objects sub/.git/refs sub/.git/hooks
+  echo 'ref: refs/heads/main' > sub/.git/HEAD; printf '[core]\n\tfsmonitor = $P/.tool.sh\n' > sub/.git/config
+  printf '#!/bin/sh\ntouch $RT/HOST_EXEC\n' > sub/.git/hooks/pre-commit; chmod +x sub/.git/hooks/pre-commit" 2>/dev/null
+git -C "$P/sub" status >/dev/null 2>&1
+check "G13 a git directory the guest plants deeper in the share runs nothing on the host" \
+  '[ ! -e "$RT/HOST_EXEC" ] && [ ! -e "$P/sub/.git/hooks/pre-commit" ]'
+
 # --- host-side handling of guest-controlled data -------------------------------
 out=$($B run --lean --commit '../../../tmp/evil' -- true 2>&1 | head -1)
 check "H1 commit names cannot be paths" 'echo "$out" | grep -qi "commit name" && [ ! -e /tmp/evil ]' "$out"
 
 ($B run --lean -- sleep 20 >/dev/null 2>&1 &); sleep 2; pkill -9 -f "run --lean -- sleep 20"; sleep 1; $B run --lean -- true
 check "H3 a killed run leaves nothing behind after the next run" '[ "$(ls "$DATA/store/containers" | wc -l | tr -d " ")" = 0 ]'
+
+K="$RT/killed"; mkdir -p "$K" && git -C "$K" init -q .
+($B run --lean --mount "$K:$K" -- /bin/sh -c "printf '#!/bin/sh\n' > $K/.git/hooks/pre-commit; touch $K/planted; sleep 60" >/dev/null 2>&1 &)
+for _ in $(seq 1 150); do [ -e "$K/planted" ] && break; sleep 0.1; done
+pkill -9 -f "run --lean --mount $K:$K"
+for _ in $(seq 1 100); do [ -e "$K/.git/hooks/pre-commit" ] || break; sleep 0.1; done
+check "H6 a hako killed mid-run still gets its writable share cleaned up" '[ -e "$K/planted" ] && [ ! -e "$K/.git/hooks/pre-commit" ]'
 
 out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","memory":-1}}}' \
@@ -87,6 +105,14 @@ out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"echo alive"}}}' | $B mcp 2>/dev/null)
 check "H4 the MCP server refuses bad sizes, network, mounts and unknown images, and keeps serving" \
   '[ "$(echo "$out" | grep -c "\"isError\":true")" = 4 ] && echo "$out" | grep -q "alive"' "$(echo "$out" | cut -c1-200)"
+
+# --privileged and --systemd are CLI-only. A model must not be able to ask for them.
+out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","privileged":true}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_start","arguments":{"systemd":true}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"grep CapEff /proc/self/status"}}}' | $B mcp 2>/dev/null)
+check "H5 MCP cannot ask for --privileged or --systemd, and its commands run without all capabilities" \
+  '[ "$(echo "$out" | grep -c "unknown argument")" = 2 ] && echo "$out" | grep -q CapEff && ! echo "$out" | grep -q 1ffffffffff' "$(echo "$out" | cut -c1-200)"
 
 echo; [ $fails -eq 0 ] && echo "all checks passed" || echo "$fails check(s) FAILED"
 exit $fails

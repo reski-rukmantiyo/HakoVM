@@ -138,101 +138,6 @@ hako commit save dev checkpoint-1          # snapshot a running sandbox without 
 Commits layer (`--from py-deps --commit py-deps-ml`), and ten sandboxes booting
 from one commit each get their own clone. More in [docs/dependencies.md](docs/dependencies.md).
 
-## systemd and Docker inside the VM
-
-By default the guest's main process is `sleep infinity`, so there is no
-`systemctl`. With `--systemd`, hako boots systemd instead:
-
-- It starts `/sbin/init` as the guest's main process.
-- It turns on everything `--privileged` turns on: all Linux capabilities, and no masked or read-only `/proc` paths.
-- It mounts tmpfs on `/run`, `/run/lock` and `/tmp`, and sets `container=hako`.
-- It waits until systemd reports that boot is finished, then runs your command.
-
-The VM is still the isolation boundary. `--privileged` gives root more power
-only inside the guest.
-
-The image must contain systemd. If it does not, hako stops with:
-`--systemd: image has no systemctl; install systemd and systemd-sysv first`.
-Booting systemd adds about 1.5 to 6.5 seconds to each run, so use the flag only
-when you need services.
-
-### Create a hako with systemd
-
-Official OCI images such as `ubuntu:26.04` do not include systemd. Install it
-once and save the result as a commit. This example also installs Docker and
-creates a `ubuntu` user with passwordless `sudo`:
-
-```bash
-hako run --network --privileged --fs-size 8192 --memory 2048 \
-  --image ubuntu:26.04 --commit u26-systemd -- /bin/bash -c '
-set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=5 update -qq
-apt-get -o Acquire::Retries=5 install -y -qq systemd systemd-sysv dbus sudo docker.io >/dev/null
-id ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu
-echo "ubuntu ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu
-chmod 440 /etc/sudoers.d/ubuntu
-usermod -aG docker ubuntu
-apt-get clean'
-hako ls            # u26-systemd should be listed
-```
-
-Without `-t`, the commit is saved only if the command exits 0. If `apt-get`
-fails because of a network problem, run the command again.
-
-### Enter it from the CLI
-
-Start an interactive shell as the `ubuntu` user:
-
-```bash
-hako run -t --systemd --network --memory 2048 --from u26-systemd -- su - ubuntu
-```
-
-Inside the VM, use `systemctl` as on any Ubuntu host:
-
-```bash
-sudo systemctl enable --now docker
-systemctl is-active docker        # active
-docker run --rm hello-world
-exit                              # destroys the VM
-```
-
-To get a root shell instead, use `-- /bin/bash` in place of `-- su - ubuntu`.
-
-Each run starts from a fresh copy of the commit. Changes made inside the VM,
-including enabled services and pulled Docker images, are lost on `exit`.
-To keep a change, make it in a run that has `--commit NAME`, then use
-`--from NAME`. The name can be the same as `--from`:
-
-```bash
-hako run -t --systemd --from u26-systemd --commit u26-systemd -- /bin/bash
-```
-
-With `-t`, the commit is saved when the session ends in any of these ways:
-`exit`, Ctrl-D, `poweroff` inside the VM, or closing the terminal. The shell's
-exit status does not matter, because it is the status of the last command you
-typed. Without `-t`, the commit is saved only if the command exits 0. In both
-modes, hako does not commit after `--timeout` expires or if the VM does not
-stop cleanly. It prints the reason instead of `committed NAME`.
-
-### Keep it running and open more shells
-
-`hako run` destroys the VM when its command exits. To keep a systemd VM up
-and enter it from several terminals, start it with `hako up`:
-
-```bash
-hako up u26 --systemd --network --memory 2048 --from u26-systemd
-hako exec -t u26 -- su - ubuntu                # first shell
-hako exec -t u26 -- su - ubuntu                # second shell, another terminal
-hako exec u26 -- systemctl is-active docker
-hako down u26 --commit u26-systemd             # stop, saving the disk
-```
-
-Each `hako exec` starts a new process in the same VM. It sees the same files
-and services as the other sessions. Closing the terminal of a `hako exec -t`
-stops that command only. The VM stays up until `hako down` or its idle
-timeout (`hako up --idle-timeout`, 30 minutes by default).
-
 ## CLI
 
 ```bash
@@ -262,7 +167,7 @@ hako ls                                     # running sandboxes and commits in o
   --timeout 60                              # kill at 60 s, exit 124
   --json                                    # one JSON object: stdout, stderr, exit, timings
   -i                                        # forward stdin to the command
-  -t                                        # interactive terminal; any exit but a timeout commits
+  -t                                        # attach this terminal; any exit but a timeout commits
   --max-output BYTES                        # cap on captured stdout and stderr (default 8 MiB)
 
 hako commit ls | save SANDBOX NAME | rm NAME | resize NAME --size MIB
@@ -316,6 +221,7 @@ Read the [changelog](CHANGELOG.md) for the defaults that changed.
 | Security model, what was tested, known limits | [docs/security.md](docs/security.md) |
 | Performance and where the time goes | [docs/performance.md](docs/performance.md) |
 | Dependencies: commit, mounts, images | [docs/dependencies.md](docs/dependencies.md) |
+| Interactive shells, systemd and Docker | [docs/systemd-docker.md](docs/systemd-docker.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Design for AI workloads | [docs/design.md](docs/design.md) |
 | vs Docker, Apple container, Lima | [docs/comparison.md](docs/comparison.md) |

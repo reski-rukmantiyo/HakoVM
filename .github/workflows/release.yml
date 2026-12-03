@@ -15,7 +15,7 @@ jobs:
       id-token: write        # sign the build attestation
       attestations: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Select Xcode
@@ -36,11 +36,11 @@ jobs:
           tar -C pkg -czf "hako-${GITHUB_REF_NAME}-arm64.tar.gz" hako vz.entitlements
           shasum -a 256 "hako-${GITHUB_REF_NAME}-arm64.tar.gz" > "hako-${GITHUB_REF_NAME}-arm64.tar.gz.sha256"
       - name: Attest
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/hako-${{ github.ref_name }}-arm64.tar.gz
       - name: Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             dist/hako-${{ github.ref_name }}-arm64.tar.gz

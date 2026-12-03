@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `hako run -t` attaches your terminal to the command, for an interactive
+  shell. The guest's window size follows yours, Ctrl-C goes to the guest, and
+  your terminal is put back however hako ends. Output passes a filter that
+  keeps cursor control and drops clipboard writes, titles and terminal queries
+  (`--raw` turns it off).
+- `--privileged` (run, up): all Linux capabilities in the guest, for example to
+  run `dockerd`.
+- `--systemd` (run, up): boots systemd as the guest's main process and waits
+  for it, so `systemctl` and services such as Docker work. See
+  [docs/systemd-docker.md](docs/systemd-docker.md).
+
+These options are command-line only; the MCP server rejects them. Contributed
+by Reski Rukmantiyo (#2).
+
+### Security
+
+Fixes for issues found in 0.4.0; [docs/security.md](docs/security.md) has the
+details (A1-A9).
+
+- `.git/config` is parsed the way git parses it. A section header git read
+  differently let `core.fsmonitor` through the share guard (#22).
+- A guest can no longer hide a hook by locking `.git/hooks`; outward links that
+  were in the share before the run and were not touched are kept (#23).
+- Git directories the guest makes or changes deeper in a share are checked:
+  only settings that cannot run a program stay, and hooks written during the
+  run are removed.
+- Sandboxes sharing one directory share one record of its protected paths; the
+  clean-up runs when the last of them stops.
+- The share clean-up runs when hako is killed (a watcher process), when a start
+  fails after the guest ran, and in `hako gc`.
+- MCP: a requested mount inside a directory another running sandbox shares
+  writable is refused, and the path checked is the path opened. Parallel
+  `sandbox_start` calls cannot boot more than `--max-sandboxes` VMs.
+- Two `hako up NAME` at once start one sandbox, not two.
+
+### Fixed
+
+- Teardown deadlines hold even when the guest agent ignores cancellation (#20).
+- `hako run --help` prints help; a commit that fails is reported instead of
+  failing the whole stop; `--commit` without overwrite cannot replace a commit
+  saved meanwhile; the Python client's `stop()` can be retried (#21).
+
 ## 0.4.0
 
 A security and reliability release with new ways to use a VM. Read "Changed

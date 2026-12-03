@@ -13,7 +13,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
     )
 }
 
@@ -46,9 +46,9 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?
     @Flag(name: .long, help: "Lean guest: less VM memory overhead, minimal mounts, no masked paths") var lean = false
     @Option(name: .long, help: "Also put this path (relative to each writable share) back after the run. Repeatable.") var protect: [String] = []
-    @Flag(name: .long, help: "All Linux capabilities, no masked or read-only /proc paths (e.g. to run dockerd). The VM stays the isolation boundary") var privileged = false
-    @Flag(name: .long, help: "Boot /sbin/init (systemd) as the guest's main process so systemctl works. Implies --privileged; the image must contain systemd") var systemd = false
     @Flag(name: .long, help: "Do not put git config, git hooks and tool settings in writable shares back after the run") var noProtect = false
+    @Flag(name: .long, help: "All Linux capabilities and no masked or read-only /proc paths in the guest, e.g. to run dockerd. The VM is still the boundary.") var privileged = false
+    @Flag(name: .long, help: "Boot /sbin/init (systemd) as the guest's main process, so systemctl works. Implies --privileged; the image must contain systemd.") var systemd = false
 
     func spec() throws -> SandboxSpec {
         var s = SandboxSpec()
@@ -56,9 +56,9 @@ struct CommonOptions: ParsableArguments {
         s.cpus = cpus; s.memoryMiB = memory; s.fsSizeMiB = fsSize
         s.mounts = try mount.map { try MountSpec.parse($0) }
         s.network = network; s.lean = lean
-        s.privileged = privileged; s.systemd = systemd
         s.kernelArgs = kernelArg; s.kernel = kernel; s.verbose = verbose
         s.protect = !noProtect; s.extraProtected = protect
+        s.privileged = privileged; s.systemd = systemd
         for m in s.mounts where !m.readOnly {
             if let why = HostPath.broadShareReason(m.host) {
                 warn("warning: sharing \(m.host) writable: \(why). The guest can change anything in it. Share a project directory, or add :ro.")
@@ -164,12 +164,13 @@ struct Run: AsyncParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("stdin")], help: "Forward hako's standard input to the command") var forwardStdin = false
     @Option(name: .long, help: "With --json: bytes of stdout, and of stderr, to keep") var maxOutput: Int = Sandbox.defaultMaxOutput
     @Flag(name: .long, help: "Print guest output to a terminal unfiltered (control sequences included)") var raw = false
-    @Flag(name: [.customShort("t"), .long], help: "Attach this terminal to the command (interactive shell). Any exit that is not a timeout commits") var tty = false
+    @Flag(name: [.customShort("t"), .customLong("tty")], help: "Attach this terminal to the command, for an interactive shell. Cursor control passes; clipboard, title and terminal queries are dropped unless --raw. Any exit that is not a timeout commits.") var tty = false
     @Argument(parsing: .captureForPassthrough) var command: [String] = ["/bin/sh", "-c", "uname -a"]
 
     func validate() throws {
-        if tty && json { throw ValidationError("--tty and --json cannot be combined") }
-        if tty && isatty(STDIN_FILENO) == 0 { throw ValidationError("--tty needs an interactive terminal on stdin") }
+        // The command takes everything after the options, so `hako run --help`
+        // would otherwise boot a VM to run a program called --help.
+        if command.first == "--help" || command.first == "-h" { throw CleanExit.helpRequest(self) }
     }
 
     func run() async throws {
@@ -193,13 +194,17 @@ struct Run: AsyncParsableCommand {
             if let t = timeout, t < 1 { throw HakoError("--timeout must be at least 1 second") }
             guard maxOutput >= 0 else { throw HakoError("--max-output must not be negative") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
+            if tty && json { throw HakoError("-t cannot be combined with --json") }
+            if tty && (isatty(STDIN_FILENO) == 0 || isatty(STDOUT_FILENO) == 0) {
+                throw HakoError("-t needs a terminal on stdin and stdout; use -i to forward piped input")
+            }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
             // Raw mode and signal forwarding start once the VM is up, so Ctrl-C
             // still interrupts a slow pull, disk grow or systemd boot.
             defer { term?.tryReset() }
             r = try await Sandbox.run(
                 spec: try opts.spec(),
-                request: ExecRequest(argv: argv, cwd: cwd, env: (tty ? [HostTerminal.termEnv] : []) + env, timeout: timeout),
+                request: ExecRequest(argv: argv, cwd: cwd, env: env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
                 stdin: forwardStdin || tty ? HandleStream(handle: .standardInput) : nil,
                 tty: term.map { t in { try t.setraw(); return try HostTerminal.ttyIO(t, forwardSignals: true) } },
@@ -226,8 +231,6 @@ struct Run: AsyncParsableCommand {
 
 /// The host terminal as a guest pty.
 enum HostTerminal {
-    static var termEnv: String { "TERM=\(ProcessInfo.processInfo.environment["TERM"] ?? "xterm")" }
-
     /// Window size changes follow SIGWINCH. With `forwardSignals`, SIGINT, SIGTERM
     /// and SIGHUP go to the guest command instead of killing hako, so closing the
     /// window still ends the run through a clean stop and can commit.
@@ -389,6 +392,8 @@ struct Gc: AsyncParsableCommand {
         try await cli {
             let fm = FileManager.default
             Env.reapStaleRuns()
+            let left = ShareRegistry.reap(dir: Env.sharesDir.path, quarantine: Env.quarantineDir.path, keepNotices: false)
+            for line in left.leftOver { print(line) }
             var removed: [String] = []
             func drop(_ url: URL) { if (try? fm.removeItem(at: url)) != nil { removed.append(url.path) } }
             for name in (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? [] where name.hasPrefix(".") && name.hasSuffix(".tmp") {

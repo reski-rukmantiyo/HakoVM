@@ -123,6 +123,7 @@ enum LineReader {
 }
 
 actor McpServer {
+    private var startsInFlight = 0
     static let protocolVersions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
     let policy: McpPolicy
@@ -273,9 +274,13 @@ actor McpServer {
             s.network = true
         }
         var mounts = policy.defaultMounts
+        var chosen: [String] = []
         for text in try a.strings("mounts", max: 16) {
-            let m = try MountSpec.parse(text)
+            var m = try MountSpec.parse(text)
             try m.validateOnDisk()
+            // Resolve once: the path checked here is the path the VM opens.
+            m.host = HostPath.resolved(m.host)
+            chosen.append(m.host)
             if let why = HostPath.broadShareReason(m.host) { throw HakoError("refusing to share \(m.host): \(why)") }
             let allowed = policy.allowAnyMount || policy.mountRoots.contains { HostPath.isInside(m.host, root: $0) }
             guard allowed else {
@@ -284,6 +289,7 @@ actor McpServer {
             mounts.append(m)
         }
         s.mounts = mounts
+        s.verifyMounts = chosen.isEmpty ? nil : chosen
         return s
     }
 
@@ -325,19 +331,25 @@ actor McpServer {
 
     private func toolStart(_ a: ToolArgs) async throws -> [String: Any] {
         try a.rejectUnknown(allowed: ["image", "from", "mounts", "network", "memory", "cpus"])
-        guard sessions.count < policy.maxSandboxes else {
-            throw HakoError("\(sessions.count) sandboxes are running, which is the limit; stop one with sandbox_stop first")
+        // Starts in flight count against the limit, or parallel calls would all pass the check.
+        guard sessions.count + startsInFlight < policy.maxSandboxes else {
+            throw HakoError("\(sessions.count + startsInFlight) sandboxes are running or starting, which is the limit; stop one with sandbox_stop first")
         }
+        startsInFlight += 1
+        defer { startsInFlight -= 1 }
         let spec = try spec(from: a)
         let s = try await Session.start(spec, idPrefix: "sb")
-        guard sessions.count < policy.maxSandboxes, !Task.isCancelled else {
+        guard !Task.isCancelled else {
             _ = try? await s.stop(hurry: true)
-            throw HakoError(Task.isCancelled ? "cancelled" : "sandbox limit reached while this one was booting")
+            throw HakoError("cancelled")
         }
         sessions[s.id] = s
-        let info: [String: Any] = ["sandbox_id": s.id, "bootMs": s.bootMs, "image": s.imageRef, "cwd": defaultCwd(spec),
+        var info: [String: Any] = ["sandbox_id": s.id, "bootMs": s.bootMs, "image": s.imageRef, "cwd": defaultCwd(spec),
                                    "network": spec.network, "mounts": spec.mounts.map(\.cliText)]
-        return McpTools.text("sandbox \(s.id) is running (\(s.imageRef), booted in \(s.bootMs) ms). It stops after \(policy.idleTimeout) s without use.", structured: info)
+        let notes = await s.notes
+        if !notes.isEmpty { info["notes"] = notes }
+        return McpTools.text("sandbox \(s.id) is running (\(s.imageRef), booted in \(s.bootMs) ms). It stops after \(policy.idleTimeout) s without use."
+                             + notes.map { "\n" + $0 }.joined(), structured: info)
     }
 
     private func session(_ a: ToolArgs) throws -> Session {
@@ -426,7 +438,13 @@ actor McpServer {
         for p in report.restoredPaths { text += "\nprotected path put back: \(p)" }
         if let k = report.kept { info["kept"] = k }
         for p in report.quarantinedSymlinks { text += "\nremoved symlink pointing outside the share: \(p)" }
-        return McpTools.text(text, structured: info)
+        for n in report.notes { text += "\n\(n)" }
+        if !report.notes.isEmpty { info["notes"] = report.notes }
+        if let e = report.commitError {
+            info["error"] = e
+            text += "\nerror: the commit was not saved: \(e)"
+        }
+        return McpTools.text(text, structured: info, isError: report.commitError != nil)
     }
 
     private func toolList() async -> [String: Any] {
@@ -471,12 +489,14 @@ enum McpTools {
         if let e = r.error { t += "\n[hako: \(e)]" }
         for p in r.restoredPaths { t += "\n[hako: protected path put back: \(p)]" }
         for p in r.quarantinedSymlinks { t += "\n[hako: removed symlink pointing outside the share: \(p)]" }
+        for n in r.notes { t += "\n[hako: \(n)]" }
         var s: [String: Any] = ["exit": Int(r.exit), "stdout": r.stdout, "stderr": r.stderr, "timedOut": r.timedOut,
                                 "stdoutTruncated": r.stdoutTruncated, "stderrTruncated": r.stderrTruncated, "totalMs": r.totalMs,
                                 "restoredPaths": r.restoredPaths, "quarantinedSymlinks": r.quarantinedSymlinks]
         if r.bootMs > 0 { s["bootMs"] = r.bootMs }
         if let c = r.committed { s["committed"] = c }
         if let e = r.error { s["error"] = e }
+        if !r.notes.isEmpty { s["notes"] = r.notes }
         if let k = r.kept { s["kept"] = k }
         return text(t, structured: s, isError: r.exit != 0 || r.error != nil)
     }

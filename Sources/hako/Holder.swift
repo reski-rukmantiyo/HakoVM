@@ -65,6 +65,18 @@ enum Holders {
         return fd
     }
 
+    /// Held (flock, exclusive) by a holder for its whole life: only one holder per name.
+    static func holdPath(_ name: String) -> String { Env.runDir.appending(path: "\(name).hold").path }
+
+    /// Whether a holder holds `name` now; nil when no holder of this version ever ran under it.
+    static func holderRunning(_ name: String) -> Bool? {
+        let fd = open(holdPath(name), O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+        return errno == EWOULDBLOCK
+    }
+
     struct Meta: Codable { var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var network: Bool; var mounts: [String] }
 
     static func list() -> [Meta] {
@@ -73,9 +85,14 @@ enum Holders {
         for f in (try? FileManager.default.contentsOfDirectory(atPath: Env.runDir.path)) ?? [] where f.hasSuffix(".json") {
             let path = Env.runDir.appending(path: f)
             guard let d = try? Data(contentsOf: path), let m = try? dec.decode(Meta.self, from: d) else { continue }
-            if kill(m.pid, 0) != 0 && errno == ESRCH {
-                // The holder died without cleaning up.
-                for ext in ["json", "sock", "log", "lock"] { unlink(Env.runDir.appending(path: "\(m.name).\(ext)").path) }
+            let running = holderRunning(m.name)
+            let pidGone = kill(m.pid, 0) != 0 && errno == ESRCH
+            if running == true {
+                if pidGone { continue }     // a new holder is starting under this name; leave its files alone
+            } else if pidGone || running == false {
+                // The holder died without cleaning up. Lock files stay: removing one that
+                // someone holds would let a second holder take the same name.
+                for ext in ["json", "sock", "log"] { unlink(Env.runDir.appending(path: "\(m.name).\(ext)").path) }
                 continue
             }
             out.append(m)
@@ -130,7 +147,7 @@ struct Up: AsyncParsableCommand {
             let lock = open(Env.runDir.appending(path: "\(name).lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
             guard lock >= 0, flock(lock, LOCK_EX) == 0 else { throw HakoError("could not lock sandbox name \(name)") }
             defer { close(lock) }
-            if Holders.list().contains(where: { $0.name == name }) {
+            if Holders.holderRunning(name) == true || Holders.list().contains(where: { $0.name == name }) {
                 if ensure { return }
                 throw HakoError("a sandbox named \(name) is already running")
             }
@@ -170,6 +187,7 @@ struct Up: AsyncParsableCommand {
                 throw HakoError("the sandbox did not start. \(log.trimmingCharacters(in: .whitespacesAndNewlines))")
             }
             if let e = o["error"] as? String { throw HakoError(e) }
+            for n in (o["notes"] as? [String]) ?? [] { warn(n) }
             if ensure { return }
             print(name)
             warn("sandbox \(name) is up (boot \(o["bootMs"] ?? "?") ms). Run: hako exec \(name) -- <command>; stop: hako down \(name)")
@@ -187,22 +205,37 @@ struct Hold: AsyncParsableCommand {
     func run() async throws {
         signal(SIGPIPE, SIG_IGN)
         let ready = LineWriter(fd: STDOUT_FILENO)
+        // Kept open, and locked, until this process exits.
+        let hold = open(Holders.holdPath(name), O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        var locked = false
+        for _ in 0..<20 where hold >= 0 {
+            if flock(hold, LOCK_EX | LOCK_NB) == 0 { locked = true; break }
+            usleep(10_000)                          // a probe from `hako ps` holds it for an instant
+        }
+        guard locked else {
+            ready.send(["error": "a sandbox named \(name) is already running"])
+            throw ExitCode(125)
+        }
         let session: Session
         let listener: Int32
+        var started: Session? = nil
         do {
             let spec = try JSONDecoder().decode(SandboxSpec.self, from: Data(self.spec.utf8))
             let path = try Holders.socketPath(name)
             session = try await Session.start(spec, idPrefix: "sb")
+            started = session
             listener = try Holders.listen(path)
             let meta = Holders.Meta(name: name, pid: getpid(), id: session.id, image: session.imageRef, started: Date(),
                                     network: spec.network, mounts: spec.mounts.map(\.cliText))
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
             try enc.encode(meta).write(to: URL(fileURLWithPath: Holders.metaPath(name)), options: .atomic)
         } catch {
+            // The VM may have booted: stop it rather than leave it running, and so its shares get their clean-up.
+            if let started { _ = try? await started.stop(hurry: true) }
             ready.send(["error": String(describing: error)])
             throw ExitCode(125)
         }
-        ready.send(["ok": true, "name": name, "bootMs": session.bootMs])
+        ready.send(["ok": true, "name": name, "bootMs": session.bootMs, "notes": session.notes])
         // Detach from the pipe `hako up` was reading.
         let devnull = open("/dev/null", O_WRONLY); dup2(devnull, STDOUT_FILENO); close(devnull)
 
@@ -333,6 +366,8 @@ actor Holder {
                     var reply: [String: Any] = ["ok": true, "quarantinedSymlinks": r.quarantinedSymlinks, "restoredPaths": r.restoredPaths]
                     if let k = r.kept { reply["kept"] = k }
                     if let c = r.committed { reply["committed"] = c }
+                    if let e = r.commitError { reply["commitError"] = e }
+                    if !r.notes.isEmpty { reply["notes"] = r.notes }
                     out.send(reply)
                 case .failure(let e): out.send(["error": e.message])
                 }
@@ -379,7 +414,7 @@ struct Exec: AsyncParsableCommand {
         do {
             guard !argv.isEmpty else { throw HakoError("no command given. Usage: hako exec \(name) -- <command>") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
-            var req: [String: Any] = ["op": "exec", "argv": argv, "cwd": cwd, "env": (tty ? [HostTerminal.termEnv] : []) + env]
+            var req: [String: Any] = ["op": "exec", "argv": argv, "cwd": cwd, "env": env]
             if let timeout { req["timeout"] = timeout }
             if forwardStdin { req["stdin"] = FileHandle.standardInput.readDataToEndOfFile().base64EncodedString() }
             let term: Terminal? = tty ? try Terminal.current : nil
@@ -402,7 +437,7 @@ struct Exec: AsyncParsableCommand {
                 try term.setraw()
             }
             defer { term?.tryReset() }
-            let so = HandleWriter(.standardOutput, raw: raw || tty), se = HandleWriter(.standardError, raw: raw)
+            let so = HandleWriter(.standardOutput, raw: raw, interactive: tty), se = HandleWriter(.standardError, raw: raw)
             let reply = try Holders.request(name, req, onSent: { w in
                 guard let term else { return }
                 Exec.pumpTerminal(term, to: w)
@@ -467,6 +502,8 @@ struct Down: AsyncParsableCommand {
             if let k = reply["kept"] as? String { warn("what was found there is kept in \(k)") }
             for p in reply["quarantinedSymlinks"] as? [String] ?? [] { warn("removed symlink pointing outside the share: \(p)") }
             if let c = reply["committed"] as? String { warn("committed \(c)") }
+            for n in reply["notes"] as? [String] ?? [] { warn(n) }
+            if let e = reply["commitError"] as? String { throw HakoError("the sandbox is destroyed, but the commit was not saved: \(e)") }
         }
     }
 }

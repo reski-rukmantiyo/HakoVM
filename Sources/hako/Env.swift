@@ -26,6 +26,8 @@ enum Env {
     static let runDir = root.appending(path: "run")
     /// Copies of what the share guard replaced, one directory per run.
     static let quarantineDir = root.appending(path: "quarantine")
+    /// Which writable shares running sandboxes use, and what to put back after them.
+    static let sharesDir = runDir.appending(path: "shares")
 
     /// Prebuilt guest init published by Apple for this framework version.
     static let initImage = "ghcr.io/apple/containerization/vminit:0.58.0"
@@ -142,7 +144,12 @@ enum Env {
         let tmp = commitsDir.appending(path: ".\(name).\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tmp) }
         try clone(rootfs, to: tmp)
-        guard rename(tmp.path, dest.path) == 0 else { throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))") }
+        // The check above is only for a friendly early error: two saves can pass it at
+        // once, so without overwrite the rename itself refuses an existing name.
+        guard renamex_np(tmp.path, dest.path, overwrite ? 0 : UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw HakoError("a commit named \(name) already exists; pick another name") }
+            throw HakoError("could not save commit \(name): \(String(cString: strerror(errno)))")
+        }
         try writeCommitMeta(name, CommitMeta(image: image, sizeInBytes: sizeInBytes, created: Date()))
     }
 
