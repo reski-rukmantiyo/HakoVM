@@ -195,20 +195,38 @@ enum Env {
     }
 
     /// Extends an unmounted ext4 image file to `size` bytes and grows its filesystem to fill it.
-    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools) throws {
+    ///
+    /// The image was written by a guest, so e2fsprogs parses hostile metadata. Each
+    /// tool runs under `sandbox-exec` with no network and write access to this one
+    /// file only, and is killed after `deadline` seconds.
+    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools, deadline: Double = 600) throws {
         let h = try FileHandle(forWritingTo: disk)
         try h.truncate(atOffset: size)
         try h.close()
+        func sbString(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        let real = disk.resolvingSymlinksInPath().path
         // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
-        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", disk.path], [0, 1]), (tools.resize2fs, [disk.path], [0])] {
+        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", real], [0, 1]), (tools.resize2fs, [real], [0])] {
+            let profile = """
+                (version 1)(allow default)(deny network*)(deny process-fork)
+                (deny file-write*)(allow file-write* (literal \(sbString(real))) (literal "/dev/null") (literal "/dev/tty"))
+                """
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: tool)
-            p.arguments = args
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            p.arguments = ["-p", profile, tool] + args
             let out = Pipe()
             p.standardOutput = out; p.standardError = out
             try p.run()
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.schedule(deadline: .now() + deadline)
+            timer.setEventHandler { kill(p.processIdentifier, SIGKILL) }
+            timer.resume()
             let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
+            timer.cancel()
+            if p.terminationReason == .uncaughtSignal {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) was killed (signal \(p.terminationStatus)) after at most \(Int(deadline)) s")
+            }
             guard okCodes.contains(Int(p.terminationStatus)) else {
                 throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (exit \(p.terminationStatus)): \(text)")
             }

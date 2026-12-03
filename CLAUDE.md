@@ -67,13 +67,16 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs; `Env.e2fsTools` is the
   one lookup). Both refuse to shrink. The guest cannot do it: the framework's
   ext4 formatter sets `sparse_super2`, which the kernel will not resize online.
-  `hako setup` runs `brew install e2fsprogs` when missing and only warns on failure.
+  The tools run under `sandbox-exec` with a 600 s kill, because the image is
+  guest-written. `hako setup` runs `brew install e2fsprogs` only from a terminal.
+- `--lean --systemd` is refused: `--lean` drops the mounts systemd needs.
 - `--privileged` gives all capabilities and drops masked/read-only paths;
   `--systemd` also boots `/sbin/init` and `Session.start` waits for
   `systemctl is-system-running` before returning. Both live in `SandboxSpec`.
 - `-t` passes a `TtyIO` (size, resizes, signals) to `Session.exec`; the guest
   pty merges stderr into stdout. `run -t` forwards SIGINT/SIGTERM/SIGHUP to the
-  guest so a closed window still commits; with a tty any non-timeout exit
+  guest (SIGKILL 5 s after SIGHUP/SIGTERM) so a closed window still commits;
+  raw mode and forwarding start only after boot; with a tty any non-timeout exit
   commits. `exec -t` sends `{"stdin"}`, `{"eof"}` and `{"resize"}` lines after
   the request on the holder socket; a dropped client cancels the command.
 - Each guest exec has its own PID namespace: `ps` in one `hako exec` does not

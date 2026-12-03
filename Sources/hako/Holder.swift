@@ -386,6 +386,17 @@ struct Exec: AsyncParsableCommand {
             if let term {
                 let size = try term.size
                 req["tty"] = true
+                signal(SIGPIPE, SIG_IGN)
+                // Hangup or termination: put the terminal back, then go. Closing the
+                // socket stops the command in the sandbox.
+                for sig in [SIGTERM, SIGHUP] {
+                    signal(sig, SIG_IGN)
+                    let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+                    let box = UncheckedBox(term)
+                    src.setEventHandler { box.value.tryReset(); Darwin.exit(128 + sig) }
+                    src.resume()
+                    Holder.signalSources.withLock { $0.append(src) }
+                }
                 // A pty with no window reports 0x0; the holder then uses 80x24.
                 if size.width > 0 && size.height > 0 { req["cols"] = Int(size.width); req["rows"] = Int(size.height) }
                 try term.setraw()

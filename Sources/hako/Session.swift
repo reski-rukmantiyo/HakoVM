@@ -45,6 +45,7 @@ struct SandboxSpec: Sendable, Codable {
         if let fsSizeMiB, !Self.fsSizeRange.contains(fsSizeMiB) {
             throw HakoError("--fs-size must be between 64 and \(Self.fsSizeRange.upperBound) MiB")
         }
+        if lean && systemd { throw HakoError("--lean and --systemd cannot be combined: systemd needs the mounts --lean drops") }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
     }
@@ -220,6 +221,8 @@ actor Session {
         let script = "command -v systemctl >/dev/null || exit 127; until [ -S /run/systemd/private ]; do sleep 0.05; done; systemctl is-system-running --wait >/dev/null 2>&1; exit 0"
         let o = try await exec(ExecRequest(argv: ["/bin/sh", "-c", script], timeout: 30), stdout: DiscardWriter(), stderr: DiscardWriter())
         if o.exit == 127 { throw HakoError("--systemd: the image has no systemctl; install systemd and systemd-sysv first") }
+        if dead { throw HakoError("--systemd: the guest stopped answering while systemd started") }
+        if o.timedOut { warn("warning: systemd did not finish starting within 30 s; continuing") }
         trace("systemd ready exit=\(o.exit)")
     }
 
@@ -260,7 +263,22 @@ actor Session {
             try? await proc.resize(to: tty.size)
             ttyTasks = [
                 Task { for await s in tty.resizes { try? await proc.resize(to: s) } },
-                Task { for await sig in tty.signals { try? await proc.kill(Signal(rawValue: sig)) } },
+                Task {
+                    // A command that ignores hangup or termination must not keep the VM alive
+                    // after its terminal is gone: SIGKILL it after a grace period.
+                    var killer: Task<Void, Never>? = nil
+                    for await sig in tty.signals {
+                        try? await proc.kill(Signal(rawValue: sig))
+                        if (sig == SIGHUP || sig == SIGTERM) && killer == nil {
+                            killer = Task {
+                                guard (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+                                trace("grace expired; SIGKILL")
+                                try? await proc.kill(.kill)
+                            }
+                        }
+                    }
+                    killer?.cancel()
+                },
             ]
         }
         defer { ttyTasks.forEach { $0.cancel() } }

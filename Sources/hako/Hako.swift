@@ -112,6 +112,11 @@ extension Setup {
             print("e2fsprogs present at \(URL(fileURLWithPath: t.e2fsck).deletingLastPathComponent().path)")
             return
         }
+        // Not from `curl | sh`: Homebrew may update itself first and take minutes.
+        guard isatty(STDIN_FILENO) == 1 else {
+            print("Growing disks (--fs-size with --from, commit resize) needs e2fsprogs: brew install e2fsprogs")
+            return
+        }
         let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
         guard let brew = (path + ["/opt/homebrew/bin", "/usr/local/bin"]).map({ "\($0)/brew" })
             .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
@@ -168,12 +173,16 @@ struct Run: AsyncParsableCommand {
     }
 
     func run() async throws {
+        let term: Terminal? = tty ? try? Terminal.current : nil
+        let resetBox = UncheckedBox(term)
+        if tty { signal(SIGPIPE, SIG_IGN) }
         // Watchdog: if teardown ever wedges past the deadline, exit anyway. The
         // VM lives in this process, so exiting destroys it.
         if let t = timeout {
             let grace = Double(t) + 30
             Task.detached {
                 try? await Task.sleep(for: .seconds(grace))
+                resetBox.value?.tryReset()
                 warn("watchdog fired after \(Int(grace))s; exiting")
                 Darwin.exit(124)
             }
@@ -185,15 +194,15 @@ struct Run: AsyncParsableCommand {
             guard maxOutput >= 0 else { throw HakoError("--max-output must not be negative") }
             for e in env where !e.contains("=") { throw HakoError("--env '\(e)' must be KEY=VALUE") }
             let argv = command.first == "--" ? Array(command.dropFirst()) : command
-            let term: Terminal? = tty ? try Terminal.current : nil
-            try term?.setraw()
+            // Raw mode and signal forwarding start once the VM is up, so Ctrl-C
+            // still interrupts a slow pull, disk grow or systemd boot.
             defer { term?.tryReset() }
             r = try await Sandbox.run(
                 spec: try opts.spec(),
                 request: ExecRequest(argv: argv, cwd: cwd, env: (tty ? [HostTerminal.termEnv] : []) + env, timeout: timeout),
                 commit: commit, stream: !json, raw: raw,
                 stdin: forwardStdin || tty ? HandleStream(handle: .standardInput) : nil,
-                tty: try term.map { try HostTerminal.ttyIO($0, forwardSignals: true) },
+                tty: term.map { t in { try t.setraw(); return try HostTerminal.ttyIO(t, forwardSignals: true) } },
                 maxOutput: maxOutput)
         } catch {
             r = .failure(String(describing: error), totalMs: Int(started.ms))
@@ -233,7 +242,10 @@ enum HostTerminal {
         let stop = AsyncSignalHandler.create(notify: [SIGINT, SIGTERM, SIGHUP])
         let signals = AsyncStream<Int32> { c in
             let t = Task { for await sig in stop.signals { c.yield(sig) } }
-            c.onTermination = { _ in t.cancel(); stop.cancel() }
+            c.onTermination = { _ in
+                t.cancel(); stop.cancel()
+                for sig in [SIGINT, SIGTERM, SIGHUP] { signal(sig, SIG_DFL) }
+            }
         }
         return TtyIO(size: size, resizes: resizes, signals: signals)
     }

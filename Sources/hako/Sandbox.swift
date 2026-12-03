@@ -36,7 +36,7 @@ enum Sandbox {
     /// result, at most `maxOutput` bytes per stream.
     static func run(
         spec: SandboxSpec, request: ExecRequest, commit: String? = nil, overwriteCommit: Bool = true,
-        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, tty: TtyIO? = nil, maxOutput: Int = defaultMaxOutput
+        stream: Bool, raw: Bool = false, stdin: (any ReaderStream)? = nil, tty: (() throws -> TtyIO)? = nil, maxOutput: Int = defaultMaxOutput
     ) async throws -> RunResult {
         let total = Clock()
         if let commit { try CommitName.validate(commit) }
@@ -45,6 +45,7 @@ enum Sandbox {
         var result = RunResult(exit: 0, bootMs: session.bootMs)
         var outcome: ExecOutcome? = nil
         do {
+            let tty = try tty?()
             outcome = try await session.exec(
                 request,
                 stdout: stream ? HandleWriter(.standardOutput, raw: raw || tty != nil) : out,
