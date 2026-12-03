@@ -44,6 +44,7 @@ enum Sandbox {
         opts: CommonOptions, cwd: String, command: [String], env: [String] = [],
         timeout: Int?, commit: String?, stream: Bool, tty: Bool = false
     ) async throws -> RunResult {
+        if let commit { try Env.validateCommitName(commit) }
         let total = Clock()
         let log = Env.makeLogger(verbose: opts.verbose)
         trace("manager init")
@@ -80,9 +81,15 @@ enum Sandbox {
                 try await p.delete()
                 return st.exitCode
             }, onExpire: {})
-            if ready == 127 { throw ValidationError("--systemd: image has no systemctl; install systemd and systemd-sysv first") }
+            if ready == 127 { throw HakoError("--systemd: image has no systemctl; install systemd and systemd-sysv first") }
             trace("systemd ready=\(ready.map(String.init) ?? "timeout")")
         }
+
+        let control = try ControlServer(
+            path: Env.store.appending(path: "containers").appending(path: id).appending(path: "control.sock").path,
+            container: container, allCapabilities: opts.allCapabilities)
+        defer { control.stop() }
+        trace("control socket \(control.path)")
 
         let out = BufferWriter(), err = BufferWriter()
         let argv = command.first == "--" ? Array(command.dropFirst()) : command
@@ -115,6 +122,22 @@ enum Sandbox {
             }
         }
         defer { resizeTask?.cancel() }
+        // Hand stop signals to the guest command so the run still ends through the
+        // clean stop below (unmount, sync) and can commit. Closing the terminal
+        // sends SIGHUP; without this, hako dies and the session's changes are lost.
+        let stopSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
+        let forwarder = AsyncSignalHandler.create(notify: stopSignals)
+        let forwardTask = Task {
+            for await sig in forwarder.signals {
+                trace("forwarding signal \(sig)")
+                try? await proc.kill(Signal(rawValue: sig))
+            }
+        }
+        defer {
+            forwardTask.cancel()
+            forwarder.cancel()
+            for sig in stopSignals { signal(sig, SIG_DFL) }
+        }
         var timedOut = false
         var status: ExitStatus
         // The agent-side timeout is unreliable when the guest is starved (fork
@@ -130,6 +153,7 @@ enum Sandbox {
             _ = await withDeadline(3, { try await proc.kill(.kill); _ = try await proc.wait(timeoutInSeconds: 2) }, onExpire: {})
         }
         trace("wait done timedOut=\(timedOut) exit=\(status.exitCode)")
+        control.stop()
         _ = await withDeadline(3, { try await proc.delete() }, onExpire: {})
         trace("proc deleted; stopping container")
         let stopped = await withDeadline(timedOut ? 3 : 10, { try await container.stop() }, onExpire: hardStop)
@@ -144,17 +168,24 @@ enum Sandbox {
         }
 
         var committed: String? = nil
-        if let name = commit {
-            guard status.exitCode == 0, !timedOut else {
-                throw ValidationError("command failed (exit \(status.exitCode)); not committing")
-            }
+        // An interactive shell's exit status is its last command's, not the
+        // session's, so with a tty any exit commits. Without a clean stop the
+        // guest never unmounted or synced the rootfs, so nothing commits.
+        let refusal: String? =
+            timedOut ? "command timed out"
+            : stopped == nil ? "the VM did not stop cleanly"
+            : status.exitCode != 0 && !tty ? "command exited \(status.exitCode)"
+            : nil
+        if let name = commit, let refusal {
+            FileHandle.standardError.write("hako: not committing \(name): \(refusal)\n".data(using: .utf8)!)
+        } else if let name = commit {
             try FileManager.default.createDirectory(at: Env.commitsDir, withIntermediateDirectories: true)
             try Env.clone(runfs, to: try Env.commitPath(name))
-            let base: Env.CommitMeta = try opts.from.map { try Env.commitMeta($0) }
-                ?? .init(image: Env.normalize(opts.image), sizeInBytes: opts.fsSize.mib(), created: Date())
-            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-            try enc.encode(Env.CommitMeta(image: base.image, sizeInBytes: base.sizeInBytes, created: Date()))
-                .write(to: Env.commitsDir.appending(path: "\(name).json"))
+            guard var meta = Env.readMeta(runfs.deletingLastPathComponent().appending(path: "meta.json")) else {
+                throw ValidationError("run metadata missing; not committing")
+            }
+            meta.created = Date()
+            try Env.writeMeta(meta, to: Env.commitsDir.appending(path: "\(name).json"))
             committed = name
         }
         trace("done")

@@ -38,7 +38,7 @@ parallel agents from the same commit never see each other's writes.
 
 Storage is APFS clones. A commit costs only the blocks that differ from its
 parent, and a run costs only the blocks it writes. `du` will lie to you and
-show the full logical size; `hako commit ls` shows the same. Real usage is the
+show the full logical size; `hako ls` shows the same. Real usage is the
 delta.
 
 This is the right tool for a project's toolchain: language runtime, compilers,

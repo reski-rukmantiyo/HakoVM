@@ -25,7 +25,7 @@ enum Env {
     static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false, kernelOverride: String? = nil) async throws -> ContainerManager {
         let kpath = kernelOverride.map { URL(fileURLWithPath: $0) } ?? kernelPath
         guard FileManager.default.fileExists(atPath: kpath.path) else {
-            throw ValidationError("no kernel at \(kpath.path). Run `hako setup` first.")
+            throw HakoError("no kernel at \(kpath.path). Run `hako setup` first.")
         }
         var kernel = Kernel(path: kpath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
@@ -105,7 +105,61 @@ enum Env {
         try FileManager.default.copyItem(at: src, to: dst)
     }
 
-    struct CommitMeta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date }
+    /// e2fsprogs from Homebrew. The guest cannot grow hako disks: the framework's
+    /// formatter sets sparse_super2, which the kernel will not resize online.
+    struct E2fsTools { var e2fsck: String; var resize2fs: String }
+
+    /// Homebrew installs e2fsprogs keg-only, so its sbin is searched after PATH.
+    static let e2fsKegDirs = ["/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"]
+
+    static func e2fsTools() -> E2fsTools? {
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        for dir in path + e2fsKegDirs {
+            let t = E2fsTools(e2fsck: "\(dir)/e2fsck", resize2fs: "\(dir)/resize2fs")
+            if FileManager.default.isExecutableFile(atPath: t.e2fsck) && FileManager.default.isExecutableFile(atPath: t.resize2fs) { return t }
+        }
+        return nil
+    }
+
+    static func requireE2fsTools() throws -> E2fsTools {
+        guard let t = e2fsTools() else { throw HakoError("growing a disk needs e2fsprogs. Run `hako setup` or `brew install e2fsprogs`") }
+        return t
+    }
+
+    /// Extend an unmounted ext4 image file to `size` bytes and grow its filesystem to fill it.
+    static func grow(_ disk: URL, to size: UInt64, with tools: E2fsTools) throws {
+        let h = try FileHandle(forWritingTo: disk)
+        try h.truncate(atOffset: size)
+        try h.close()
+        // e2fsck exits 1 when it fixed something; resize2fs requires a fresh check.
+        for (tool, args, okCodes) in [(tools.e2fsck, ["-fy", disk.path], [0, 1]), (tools.resize2fs, [disk.path], [0])] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: tool)
+            p.arguments = args
+            let out = Pipe()
+            p.standardOutput = out; p.standardError = out
+            try p.run()
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            p.waitUntilExit()
+            guard okCodes.contains(Int(p.terminationStatus)) else {
+                throw HakoError("\(URL(fileURLWithPath: tool).lastPathComponent) failed (exit \(p.terminationStatus)): \(text)")
+            }
+        }
+    }
+
+    /// Describes a run directory (`meta.json`) or a commit (`NAME.json`).
+    /// cpus and memoryMiB are optional: commits made before they existed lack them.
+    struct Meta: Codable { var image: String; var sizeInBytes: UInt64; var created: Date; var cpus: Int? = nil; var memoryMiB: UInt64? = nil }
+
+    static func writeMeta(_ m: Meta, to url: URL) throws {
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        try enc.encode(m).write(to: url)
+    }
+    static func readMeta(_ url: URL) -> Meta? {
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return try? dec.decode(Meta.self, from: d)
+    }
 
     /// Commit names are a single path segment: letters, digits, dot, dash, underscore.
     static func validateCommitName(_ name: String) throws {
@@ -117,13 +171,18 @@ enum Env {
         try validateCommitName(name)
         return commitsDir.appending(path: "\(name).ext4")
     }
-    static func commitMeta(_ name: String) throws -> CommitMeta {
+    static func commitMeta(_ name: String) throws -> Meta {
         try validateCommitName(name)
-        let url = commitsDir.appending(path: "\(name).json")
-        guard let d = try? Data(contentsOf: url) else { throw ValidationError("no commit named \(name)") }
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        return try dec.decode(CommitMeta.self, from: d)
+        guard let m = readMeta(commitsDir.appending(path: "\(name).json")) else { throw HakoError("no commit named \(name)") }
+        return m
     }
+}
+
+/// A failure while running, not bad command-line input. ArgumentParser prints a
+/// ValidationError with the usage banner; any other error prints its message alone.
+struct HakoError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
 }
 
 /// Collects process output in memory.

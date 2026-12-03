@@ -168,11 +168,11 @@ echo "ubuntu ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ubuntu
 chmod 440 /etc/sudoers.d/ubuntu
 usermod -aG docker ubuntu
 apt-get clean'
-hako commit ls     # u26-systemd should be listed
+hako ls            # u26-systemd should be listed
 ```
 
-The commit is saved only if the command exits 0. If `apt-get` fails because
-of a network problem, run the command again.
+Without `-t`, the commit is saved only if the command exits 0. If `apt-get`
+fails because of a network problem, run the command again.
 
 ### Enter it from the CLI
 
@@ -196,7 +196,46 @@ To get a root shell instead, use `-- /bin/bash` in place of `-- su - ubuntu`.
 Each run starts from a fresh copy of the commit. Changes made inside the VM,
 including enabled services and pulled Docker images, are lost on `exit`.
 To keep a change, make it in a run that has `--commit NAME`, then use
-`--from NAME`. The commit is saved only if that run exits 0.
+`--from NAME`. The name can be the same as `--from`:
+
+```bash
+hako run -t --systemd --from u26-systemd --commit u26-systemd -- /bin/bash
+```
+
+With `-t`, the commit is saved when the session ends in any of these ways:
+`exit`, Ctrl-D, `poweroff` inside the VM, or closing the terminal. The shell's
+exit status does not matter, because it is the status of the last command you
+typed. Without `-t`, the commit is saved only if the command exits 0. In both
+modes, hako does not commit after `--timeout` expires or if the VM does not
+stop cleanly. It prints `hako: not committing NAME: <reason>` instead.
+
+### Open another shell in a running VM
+
+Find the sandbox name with `hako ls`. Then attach to it from another terminal:
+
+```bash
+hako ls                                           # NAME column, e.g. hako-4b514463
+hako exec -t hako-4b514463 -- su - ubuntu         # second interactive shell
+hako exec hako-4b5 -- systemctl is-active docker  # a unique prefix of the name also works
+```
+
+`hako exec` starts a new process in the same VM. The process sees the same
+files, processes and services as the first session, and with `--systemd` it
+can use `systemctl`. Put the options (`-t`, `--cwd`, `--env`) before the
+sandbox name. Anything after the name is the command.
+
+- Changes made through `hako exec` are in the same rootfs. If the first
+  session has `--commit NAME`, they are saved with it.
+- The exit status of the command is the exit status of `hako exec`.
+- Ctrl-C, `kill`, and a closed output pipe (for example `| head`) reach the
+  whole process group of the command, as in a local terminal. If the
+  `hako exec` client dies, the group gets SIGHUP. Jobs started with `nohup`
+  or `setsid` keep running.
+- When the first `hako run` session ends, the VM stops. Every `hako exec`
+  session in it ends too.
+- Only the user who started the sandbox can connect to it.
+- A sandbox started by a hako version without `hako exec` cannot be entered.
+  Stop it and start it again.
 
 ## CLI
 
@@ -207,9 +246,11 @@ hako run [opts] -- <cmd...>                # fresh VM, run one command, destroy
 hako run --image python:3.12-alpine -- ... # any OCI image; short names resolve like Docker
 hako run --mount /host/dir:/work -- ...    # share a directory (repeatable)
 hako run --network -- ...                  # give this run a NAT interface
-hako run --commit NAME -- ...             # save the rootfs after the command exits 0
+hako run --commit NAME -- ...             # save the rootfs after the command exits 0 (any exit with -t)
 hako run --from NAME -- ...               # boot a clone of a commit
-hako commit ls | hako commit rm NAME      # manage commits
+hako run --from NAME --fs-size 16384 -- ...  # grow the commit's disk (needs `brew install e2fsprogs`; never shrinks)
+hako ls | hako commit rm NAME             # list sandboxes and commits; remove a commit
+hako exec [-t] NAME -- <cmd...>           # run a command in a running sandbox (from `hako ls`)
 hako run --json --timeout 60 -- ...       # machine-readable result, kill after 60 s (exit 124)
 hako run --lean -- ...                    # minimal guest mounts, no VM overhead: ~30 ms faster
 hako run -t -- /bin/bash                  # interactive shell inside the VM
@@ -255,6 +296,7 @@ See the [roadmap](docs/roadmap.md) for order and status.
 
 | Topic | Link |
 |---|---|
+| Command examples | [docs/examples.md](docs/examples.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Using it from agents (CLI JSON, MCP, Claude Code hook) | [docs/agents.md](docs/agents.md) |
 | Security model and red-team results | [docs/security.md](docs/security.md) |

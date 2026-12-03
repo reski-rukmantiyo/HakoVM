@@ -56,6 +56,8 @@ All tests run against v0.3.0 on macOS 26.4, M4. Scripted in
 | H2 | Hostile command text through the Claude Code hook (quotes, `$( )`, backticks) | Passed through verbatim; nothing executed on the host. |
 | H3 | `kill -9` hako mid-run | **Found**: run directory leaked. **Fixed**: pid file per run, stale runs reaped on the next invocation. VM itself dies with the process. |
 | H4 | MCP tool asks for `network` or extra `mounts` | Refused unless the server was started with `--allow-network` / `--allow-mounts`. |
+| H5 | Another host user connects to a sandbox's `control.sock` for `hako exec` | Refused. The socket is mode 0600 and the server checks the peer uid with `getpeereid`. The same user can already run anything as themselves, so `hako exec` adds no new access. |
+| H6 | `hako exec` client exits or closes its output pipe while the guest writes | The guest process group gets SIGPIPE (closed pipe) or SIGHUP (client gone). The server ignores SIGPIPE, so the VM keeps running. |
 
 ## Known limits, not fixed
 
@@ -73,6 +75,12 @@ All tests run against v0.3.0 on macOS 26.4, M4. Scripted in
   three seconds of the deadline. One earlier untraced run hung; the watchdog
   now bounds that at timeout + 30 s for the CLI. For the MCP server, a wedged
   run would hold one VM until the server restarts.
+- **A guest process that writes output faster than the host reads it can
+  stall `vminitd`.** Its stdio relay drains each pipe in a loop on one thread.
+  While that loop runs, no new process can start in the guest. `hako exec`
+  signals the whole process group when its client goes away, so its own
+  commands do not cause this. A guest program that floods a stream that is
+  still being read can.
 - **Apple's stack is the trust root.** A bug in Virtualization.framework or in
   `vminitd` is outside what this project can fix.
 

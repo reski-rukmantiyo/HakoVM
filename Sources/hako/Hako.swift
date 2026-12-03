@@ -10,7 +10,7 @@ struct Hako: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
-        subcommands: [Setup.self, Run.self, Bench.self, Pull.self, Commit.self, Mcp.self]
+        subcommands: [Setup.self, Run.self, Exec.self, Ls.self, Bench.self, Pull.self, Commit.self, Mcp.self]
     )
 }
 
@@ -19,7 +19,7 @@ struct CommonOptions: ParsableArguments {
     var image: String = "ghcr.io/linuxcontainers/alpine:3.20"
     @Option(name: .long) var cpus: Int = 2
     @Option(name: .long, help: "Memory in MiB") var memory: UInt64 = 1024
-    @Option(name: .long, help: "Rootfs size in MiB") var fsSize: UInt64 = 2048
+    @Option(name: .long, help: "Rootfs size in MiB (default 2048). With --from, grows the commit's disk and filesystem; shrinking is refused") var fsSize: UInt64?
     @Option(name: .long, help: "Host dir to share, host:guest") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
@@ -35,16 +35,22 @@ struct CommonOptions: ParsableArguments {
 
 extension CommonOptions {
     /// Resolve image + base rootfs, clone a private rootfs for this run, build the container.
-    func makeContainer(_ mgr: inout ContainerManager, id: String) async throws -> (LinuxContainer, URL) {
+    func makeContainer(_ mgr: inout ContainerManager, id: String) async throws -> (container: LinuxContainer, runfs: URL) {
         let store = mgr.imageStore
         let ref: String
         let base: URL
         let size: UInt64
+        var growTools: Env.E2fsTools? = nil
         if let from {
             let meta = try Env.commitMeta(from)
-            ref = meta.image; size = meta.sizeInBytes; base = try Env.commitPath(from)
+            ref = meta.image; base = try Env.commitPath(from)
+            size = fsSize?.mib() ?? meta.sizeInBytes
+            guard size >= meta.sizeInBytes else {
+                throw ValidationError("--fs-size \(size / 1_048_576) MiB is smaller than commit '\(from)' (\(meta.sizeInBytes / 1_048_576) MiB); shrinking is not supported")
+            }
+            if size > meta.sizeInBytes { growTools = try Env.requireE2fsTools() }
         } else {
-            ref = Env.normalize(image); size = fsSize.mib()
+            ref = Env.normalize(image); size = (fsSize ?? 2048).mib()
             let img = try await store.get(reference: ref, pull: true)
             base = try await Env.baseRootfs(for: img, sizeInBytes: size)
         }
@@ -53,8 +59,10 @@ extension CommonOptions {
         let dir = Env.store.appending(path: "containers").appending(path: id)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try "\(getpid())".write(to: dir.appending(path: "pid"), atomically: true, encoding: .utf8)
+        try Env.writeMeta(.init(image: ref, sizeInBytes: size, created: Date(), cpus: cpus, memoryMiB: memory), to: dir.appending(path: "meta.json"))
         let runfs = dir.appending(path: "rootfs.ext4")
         try Env.clone(base, to: runfs)
+        if let growTools { try Env.grow(runfs, to: size, with: growTools) }
         let rootfs = Containerization.Mount.block(format: "ext4", source: runfs.path, destination: "/", options: [])
         let c = try await mgr.create(id, image: img, rootfs: rootfs, networking: network) { cfg in try self.apply(to: &cfg) }
         return (c, runfs)
@@ -104,7 +112,7 @@ extension CommonOptions {
 
 /// One-time host setup: kernel, guest init, a base image.
 struct Setup: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Download the kernel and cache the base images")
+    static let configuration = CommandConfiguration(abstract: "Download the kernel, cache the base images, install e2fsprogs")
     @Flag(name: .long) var force = false
 
     func run() async throws {
@@ -115,7 +123,7 @@ struct Setup: AsyncParsableCommand {
             let (dl, _) = try await URLSession.shared.download(from: URL(string: Env.kernelURL)!)
             let bytes = try Data(contentsOf: dl)
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard digest == Env.kernelSHA256 else { throw ValidationError("kernel checksum mismatch: \(digest)") }
+            guard digest == Env.kernelSHA256 else { throw HakoError("kernel checksum mismatch: got \(digest), expected \(Env.kernelSHA256)") }
             try? fm.removeItem(at: Env.kernelPath)
             try bytes.write(to: Env.kernelPath)
             print("Kernel installed at \(Env.kernelPath.path)")
@@ -128,7 +136,33 @@ struct Setup: AsyncParsableCommand {
             _ = try await store.get(reference: ref, pull: true)
             print("cached \(ref) (\(Int(c.ms)) ms)")
         }
+        try installE2fsprogs()
         print("Ready. Try: hako run -- uname -a")
+    }
+
+    /// `--fs-size --from` and `commit resize` grow disks on the host with e2fsprogs.
+    /// Without Homebrew this only warns: everything else works without it.
+    func installE2fsprogs() throws {
+        if let t = Env.e2fsTools() {
+            print("e2fsprogs present at \(URL(fileURLWithPath: t.e2fsck).deletingLastPathComponent().path)")
+            return
+        }
+        let path = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":").map(String.init)
+        guard let brew = (path + ["/opt/homebrew/bin", "/usr/local/bin"]).map({ "\($0)/brew" })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            print("warning: Homebrew not found; skipping e2fsprogs. Growing disks (--fs-size with --from, commit resize) needs `brew install e2fsprogs`.")
+            return
+        }
+        print("Installing e2fsprogs with Homebrew...")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: brew)
+        p.arguments = ["install", "e2fsprogs"]
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0, Env.e2fsTools() != nil else {
+            throw HakoError("`brew install e2fsprogs` failed (exit \(p.terminationStatus))")
+        }
+        print("e2fsprogs installed")
     }
 }
 
@@ -182,29 +216,89 @@ struct Run: AsyncParsableCommand {
     }
 }
 
-/// Manage committed rootfs images.
-struct Commit: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "List or remove committed rootfs images", subcommands: [List.self, Remove.self], defaultSubcommand: List.self)
-    struct List: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(commandName: "ls")
-        func run() async throws {
-            let fm = FileManager.default
-            let items = (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? []
-            for f in items.filter({ $0.hasSuffix(".json") }).sorted() {
-                let name = String(f.dropLast(5))
-                let m = try Env.commitMeta(name)
-                let attrs = try? fm.attributesOfItem(atPath: (try Env.commitPath(name)).path)
-                let mb = ((attrs?[.size] as? UInt64) ?? 0) / 1_048_576
-                print("\(name)\t\(m.image)\t\(mb) MiB\t\(m.created.formatted(date: .abbreviated, time: .shortened))")
-            }
+/// List running sandboxes and saved commits.
+struct Ls: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "List running sandboxes and saved commits")
+
+    func run() async throws {
+        let fm = FileManager.default
+        var rows: [[String]] = [["NAME", "STATUS", "IMAGE", "CPUS", "MEMORY", "DISK", "CREATED", "UPDATED"]]
+        func row(_ name: String, _ status: String, _ m: Env.Meta, disk: URL) {
+            let updated = (try? fm.attributesOfItem(atPath: disk.path))?[.modificationDate] as? Date
+            rows.append([name, status, m.image, m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Self.size) ?? "-",
+                         Self.size(m.sizeInBytes / 1_048_576), Self.date(m.created), updated.map(Self.date) ?? "-"])
+        }
+
+        let runs = Env.store.appending(path: "containers")
+        for id in ((try? fm.contentsOfDirectory(atPath: runs.path)) ?? []).sorted() {
+            let d = runs.appending(path: id)
+            guard let txt = try? String(contentsOf: d.appending(path: "pid"), encoding: .utf8),
+                  let pid = pid_t(txt.trimmingCharacters(in: .whitespacesAndNewlines)), kill(pid, 0) == 0 || errno == EPERM,
+                  let m = Env.readMeta(d.appending(path: "meta.json")) else { continue }
+            row(id, "running", m, disk: d.appending(path: "rootfs.ext4"))
+        }
+        for f in ((try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? []).filter({ $0.hasSuffix(".json") }).sorted() {
+            let name = String(f.dropLast(5))
+            guard let m = try? Env.commitMeta(name) else { continue }
+            row(name, "committed", m, disk: try Env.commitPath(name))
+        }
+
+        let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+        for r in rows {
+            print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                .trimmingCharacters(in: .whitespaces))
         }
     }
+
+    static func size(_ mib: UInt64) -> String {
+        mib >= 1024 && mib % 1024 == 0 ? "\(mib / 1024) GiB" : mib >= 1024 ? String(format: "%.1f GiB", Double(mib) / 1024) : "\(mib) MiB"
+    }
+    static func date(_ d: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.string(from: d)
+    }
+}
+
+/// Remove committed rootfs images. `hako ls` lists them.
+struct Commit: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(abstract: "Manage committed rootfs images (list them with `hako ls`)", subcommands: [Remove.self, Resize.self])
     struct Remove: AsyncParsableCommand {
         static let configuration = CommandConfiguration(commandName: "rm")
         @Argument var name: String
         func run() async throws {
             try? FileManager.default.removeItem(at: try Env.commitPath(name))
             try? FileManager.default.removeItem(at: Env.commitsDir.appending(path: "\(name).json"))
+        }
+    }
+
+    /// The guest can't grow its root online: the framework formats ext4 with
+    /// sparse_super2, which the kernel's online resize rejects. So grow offline here.
+    struct Resize: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "Grow a commit's disk (needs e2fsprogs; `hako setup` installs it)",
+            discussion: "Do not run while a session that will --commit to the same name is open: its exit overwrites the result.")
+        @Argument var name: String
+        @Option(name: .long, help: "New disk size in MiB") var size: UInt64
+
+        func run() async throws {
+            let meta = try Env.commitMeta(name)
+            let path = try Env.commitPath(name)
+            let newBytes = size.mib()
+            let current = try FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64 ?? meta.sizeInBytes
+            guard newBytes > current else {
+                throw HakoError("\(name) is already \(current / 1_048_576) MiB; resize only grows")
+            }
+            let tools = try Env.requireE2fsTools()
+
+            let tmp = Env.commitsDir.appending(path: ".resize-\(UUID().uuidString).ext4")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try Env.clone(path, to: tmp)
+            try Env.grow(tmp, to: newBytes, with: tools)
+            guard rename(tmp.path, path.path) == 0 else { throw HakoError("replace \(path.path): \(String(cString: strerror(errno)))") }
+            var updated = meta
+            updated.sizeInBytes = newBytes
+            try Env.writeMeta(updated, to: Env.commitsDir.appending(path: "\(name).json"))
+            print("\(name): \(current / 1_048_576) MiB -> \(size) MiB")
         }
     }
 }

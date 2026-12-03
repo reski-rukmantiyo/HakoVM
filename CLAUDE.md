@@ -8,9 +8,10 @@ workloads. Swift 6, Apple Silicon, macOS 26+.
 
 ```
 Sources/hako/
-  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Bench, Commit, Mcp; CommonOptions.makeContainer
+  Hako.swift    # ArgumentParser CLI: Setup, Pull, Run, Exec, Ls, Bench, Commit, Mcp; CommonOptions.makeContainer
   Sandbox.swift # Sandbox.run: boot → exec → bounded teardown → RunResult; withDeadline; HAKO_TRACE
   Mcp.swift     # MCP stdio server (hand-rolled JSON-RPC, no SDK): hako_run, hako_commits
+  Exec.swift    # `hako exec`: per-run control.sock (unix socket, fds passed via SCM_RIGHTS); ControlServer + client
   Env.swift    # Env (paths, ContainerManager factory), BufferWriter,
                # HandleWriter (Writer impls), Clock
 signing/vz.entitlements   # com.apple.security.virtualization
@@ -46,6 +47,11 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   once; each run `clonefile`s it into `~/.hako/store/containers/<id>/rootfs.ext4`
   and passes it as `Mount.block` to `mgr.create(id, image:, rootfs:)`.
   `--commit` clones the run's file to `~/.hako/commits/NAME.ext4` + `NAME.json`.
+- `--fs-size` with `--from` grows the cloned disk on the host before boot
+  (`Env.grow`: truncate, `e2fsck -fy`, `resize2fs`, from Homebrew e2fsprogs).
+  `hako setup` runs `brew install e2fsprogs` when missing (warns, no fail, without brew);
+  `Env.e2fsTools` is the one lookup (PATH, then the keg sbin). It refuses to shrink. The guest cannot do it: the framework's ext4 formatter
+  sets `sparse_super2`, and the kernel will not resize that online.
 - `--lean` sets cpuOverhead 0, memoryOverhead 32 MiB, four mounts, no masked
   or readonly paths. ~30 ms faster. Opt-in.
 - `hooks/claude-code-bash.py` is a PreToolUse hook returning `updatedInput`;
@@ -61,6 +67,16 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   to stderr; use it first for any hang.
 - `CommonOptions` can't be constructed with `init()`; use
   `try CommonOptions.parse([])` (see Mcp.swift).
+- Every `Sandbox.run` serves `~/.hako/store/containers/<id>/control.sock` (mode 0600,
+  peer uid checked) once booted. `hako exec` sends its stdin/stdout/stderr fds plus one
+  JSON request line; the server execs with those fds directly, so there is no byte relay.
+  The server ignores SIGPIPE: a dead client must never kill the process that holds the VM.
+- `hako exec` signals go to the exec's process group through the agent's raw
+  `kill(pid: -leader)` RPC (vmexec `setsid`s each exec, so `LinuxProcess.pid`
+  is the pgid). Do not use a helper exec for this: an orphan writer flooding
+  stdout spins vminitd's relay loop, and no new guest process can start until
+  it stops. Do not stall the stdout writer either; vminitd's vsock write blocks
+  and the whole VM wedges.
 - Red-team script: `scripts/redteam.sh`; findings and fixes in docs/security.md.
 
 ## Build & test
