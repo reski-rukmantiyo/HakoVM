@@ -1,0 +1,8 @@
+# Upstream Linux release the guest kernel is built from (6.18 LTS line).
+LINUX_VERSION=6.18.64
+# SHA-256 of linux-$LINUX_VERSION.tar.xz. Empty means: trust the kernel.org
+# signature only, and print the hash so it can be pinned here.
+LINUX_SHA256=
+# HakoVM build revision. Bump it when hako.config changes but LINUX_VERSION
+# does not. The release tag is kernel-$LINUX_VERSION-$HAKO_REV.
+HAKO_REV=hako1

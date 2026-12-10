@@ -1,6 +1,6 @@
 BIN := .build/release/hako
 
-.PHONY: build sign test redteam bench install clean
+.PHONY: build sign test redteam bench install clean kernel
 build:
 	swift build -c release --product hako
 	$(MAKE) sign
@@ -27,3 +27,12 @@ install: build
 	install -m 755 $(BIN) $(HOME)/.local/bin/hako
 	codesign --force --sign - --timestamp=none --entitlements=signing/vz.entitlements $(HOME)/.local/bin/hako
 	@echo "installed to $(HOME)/.local/bin/hako"
+
+# Guest kernel, built in a Linux container (Docker or Apple's `container`).
+# Output: kernel/dist/vmlinux-arm64. See kernel/README.md.
+KRUN ?= $(shell command -v docker || command -v container)
+kernel:
+	$(KRUN) run --rm --cpus 8 --memory 8g -v $(CURDIR):/src -w /src ubuntu:24.04 bash -c '\
+	  apt-get update -q && apt-get install -y -q --no-install-recommends bc bison flex gcc make libc6-dev \
+	    libelf-dev libssl-dev dwarves cpio python3 xz-utils gnupg curl ca-certificates dirmngr >/dev/null && \
+	  kernel/build.sh kernel/dist'
