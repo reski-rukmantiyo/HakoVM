@@ -260,17 +260,20 @@ struct Ls: AsyncParsableCommand {
 
     func run() async throws {
         try await cli {
-            func diskMiB(_ url: URL) -> UInt64 {
-                ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64 ?? 0) / 1_048_576
+            func disk(_ url: URL) -> (size: String, modified: String) {
+                guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return ("-", "-") }
+                return (Self.size((a[.size] as? UInt64 ?? 0) / 1_048_576), (a[.modificationDate] as? Date).map(Self.date) ?? "-")
             }
-            var rows = [["NAME", "STATUS", "IMAGE", "DISK", "CREATED"]]
+            var rows = [["NAME", "STATUS", "IMAGE", "CPUS", "MEMORY", "DISK", "CREATED", "MODIFIED"]]
             for m in Holders.list() {
-                let disk = diskMiB(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
-                rows.append([m.name, "running", m.image, Self.size(disk), Self.date(m.started)])
+                let d = disk(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
+                rows.append([m.name, "running", m.image, m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Self.size) ?? "-",
+                             d.size, Self.date(m.started), d.modified])
             }
             for name in Env.commitNames() {
                 guard let m = try? Env.commitMeta(name) else { continue }
-                rows.append([name, "committed", m.image, Self.size(diskMiB(try Env.commitPath(name))), Self.date(m.created)])
+                let d = disk(try Env.commitPath(name))
+                rows.append([name, "committed", m.image, "-", "-", d.size, Self.date(m.created), d.modified])
             }
             let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
             for r in rows {

@@ -77,7 +77,11 @@ enum Holders {
         return errno == EWOULDBLOCK
     }
 
-    struct Meta: Codable { var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var network: Bool; var mounts: [String] }
+    /// `cpus` and `memoryMiB` are optional: a holder started by an older hako wrote neither.
+    struct Meta: Codable {
+        var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var network: Bool; var mounts: [String]
+        var cpus: Int?; var memoryMiB: UInt64?
+    }
 
     static func list() -> [Meta] {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
@@ -226,7 +230,7 @@ struct Hold: AsyncParsableCommand {
             started = session
             listener = try Holders.listen(path)
             let meta = Holders.Meta(name: name, pid: getpid(), id: session.id, image: session.imageRef, started: Date(),
-                                    network: spec.network, mounts: spec.mounts.map(\.cliText))
+                                    network: spec.network, mounts: spec.mounts.map(\.cliText), cpus: spec.cpus, memoryMiB: spec.memoryMiB)
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
             try enc.encode(meta).write(to: URL(fileURLWithPath: Holders.metaPath(name)), options: .atomic)
         } catch {
