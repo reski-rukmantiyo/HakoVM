@@ -31,11 +31,42 @@ for cid,port in [(2,1024),(2,8080),(1,1024),(3,1024)]:
 else echo "SKIP  G3 (no py-deps commit)"; fi
 
 # Lean guests have no /sys, so interfaces are read from /proc/net/dev. The run
-# with --network is the positive control: the same count must see eth0 there.
+# with the default (nat) is the positive control: the same count must see eth0 there.
 nics='tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | grep -c "^eth"'
-out=$($B run --lean -- /bin/sh -c "wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; $nics" 2>/dev/null)
-ctl=$($B run --lean --network -- /bin/sh -c "$nics" 2>/dev/null)
-check "G2 no network interface unless --network" '! echo "$out" | grep -q REACHED && [ "$(echo "$out" | tail -1)" = 0 ] && [ "$ctl" = 1 ]' "without: $out | with --network: $ctl"
+out=$($B run --lean --net none -- /bin/sh -c "wget -q -T 2 -O- http://1.1.1.1 >/dev/null 2>&1 && echo REACHED; $nics" 2>/dev/null)
+ctl=$($B run --lean -- /bin/sh -c "$nics" 2>/dev/null)
+check "G2 no network interface with --net none" '! echo "$out" | grep -q REACHED && [ "$(echo "$out" | tail -1)" = 0 ] && [ "$ctl" = 1 ]' "none: $out | default: $ctl"
+
+# --- network modes --------------------------------------------------------------
+addr='ip -4 -o addr show eth0 | awk "{print \$4}" | cut -d/ -f1'
+$B network create rt-other >/dev/null 2>&1
+$B up rt-n1 --lean >/dev/null 2>&1; $B up rt-n2 --lean >/dev/null 2>&1; $B up rt-n3 --lean --net nat:rt-other >/dev/null 2>&1
+a1=$($B exec rt-n1 -- /bin/sh -c "$addr"); a2=$($B exec rt-n2 -- /bin/sh -c "$addr"); a3=$($B exec rt-n3 -- /bin/sh -c "$addr")
+same=$($B exec rt-n1 -- ping -c1 -W2 "$a2" >/dev/null 2>&1 && echo yes || echo no)
+cross=$($B exec rt-n3 -- ping -c1 -W2 "$a1" >/dev/null 2>&1 && echo yes || echo no)
+check "N1 VMs on one NAT network get distinct addresses and reach each other; another NAT network cannot" \
+  '[ -n "$a1" ] && [ "$a1" != "$a2" ] && [ "$same" = yes ] && [ "$cross" = no ]' "n1=$a1 n2=$a2 n3=$a3 same=$same cross=$cross"
+for n in rt-n1 rt-n2 rt-n3; do $B down $n >/dev/null 2>&1; done
+$B network rm rt-other >/dev/null 2>&1
+
+$B up rt-h1 --lean --net host-only >/dev/null 2>&1; $B up rt-h2 --lean --net host-only >/dev/null 2>&1
+h2=$($B exec rt-h2 -- /bin/sh -c "$addr")
+out=$($B exec rt-h1 -- /bin/sh -c "gw=\$(ip route | awk '/default/{print \$3}'); ping -c1 -W2 $h2 >/dev/null 2>&1 && echo PEER; ping -c1 -W2 1.1.1.1 >/dev/null 2>&1 && echo INTERNET; ping -c1 -W2 \$gw >/dev/null 2>&1 && echo GATEWAY" 2>&1)
+check "N2 host-only VMs reach the Mac only: not each other, not the internet" \
+  '[ "$(echo $out)" = GATEWAY ]' "h2=$h2 got: $(echo $out)"
+for n in rt-h1 rt-h2; do $B down $n >/dev/null 2>&1; done
+
+out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"tail -n +3 /proc/net/dev | grep -c eth || true"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","net":"nat"}}}' | $B mcp 2>/dev/null)
+check "N3 an MCP call gets no network unless it asks, and nat is refused without --allow-net nat" \
+  'echo "$out" | grep -q "\"stdout\":\"0" && echo "$out" | grep -q "allow-net nat"' "$(echo "$out" | cut -c1-200)"
+
+out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hako_run","arguments":{"command":"true","net":"host-only"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_start","arguments":{"net":"bridged:en0"}}}' | $B mcp --allow-net nat,internal,egress 2>/dev/null)
+check "N4 MCP clients never get host-only or bridged, whatever the flags" \
+  '[ "$(echo "$out" | grep -c "never available to MCP clients")" = 2 ]' "$(echo "$out" | cut -c1-200)"
 
 # --- shared directories -------------------------------------------------------
 $B run --lean --mount "$RT/share:/work" -- /bin/sh -c "ln -s /etc/passwd /work/a; ln -s ../outside.txt /work/b; ln -s ../not-yet.txt /work/c; ln -s $RT/not-yet-abs.txt /work/d; echo x > /work/f; ln -s f /work/ok" 2>/dev/null

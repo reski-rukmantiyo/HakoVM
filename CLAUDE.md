@@ -59,8 +59,13 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   directories the guest made deeper in a share by `isSafeInNewRepository`. The
   parser returns nil on anything it is not sure git reads the same way, and nil
   means "restore". Never loosen it without a parser-differential test.
-- Networking is off by default. `--network` builds a `VmnetNetwork`; the guest
-  then reaches the internet and host services bound to all interfaces.
+- `--net` (`NetMode` in HakoCore) defaults to `nat:default` in the CLI and to
+  `none` in `SandboxSpec`, MCP and the hook. `nat:NAME` joins a vmnet network
+  held by a `_net-hold` process (`Net.swift`); the VM process rebuilds it from
+  the serialization bytes and holds its address while its socket stays open.
+  A dead holder takes its network down. `host-only` is a per-process
+  `VmnetNetwork(mode: .VMNET_HOST_MODE)`. MCP never grants `host-only` or
+  `bridged`. NAT and host-only guests reach host services bound to all interfaces.
 - VM size goes through `VMResources` in `mgr.create(..., vm:)`. Base images
   are flattened once by `SnapshotManager` (cross-process locked) under
   `~/.hako/snapshots/<MiB>/` and cloned per run; `--commit` clones the run's

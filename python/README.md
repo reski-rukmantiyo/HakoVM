@@ -19,7 +19,7 @@ with Hako() as hk:
 ```
 
 `Hako(...)` starts `hako mcp` and takes its policy as keyword arguments
-(`allow_network`, `allow_pull`, `allow_mount_under`, `max_sandboxes`, ...); the
+(`allow_net`, `allow_pull`, `allow_mount_under`, `max_sandboxes`, ...); the
 defaults are the tight ones. `hakovm.gym.HakoEnv` is a Gymnasium-style
 environment with one VM per episode.
 

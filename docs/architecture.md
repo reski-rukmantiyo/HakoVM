@@ -52,7 +52,8 @@ sequenceDiagram
 2. The image layers are flattened into an ext4 block file per sandbox.
 3. `LinuxContainer.create()` builds a `VZVirtualMachineConfiguration`:
    kernel, initfs (read-only ext4 with `vminitd`), rootfs block, virtiofs
-   shares, a vsock device. No network device is attached.
+   shares, a vsock device, and with `--net nat` or `host-only` one virtio-net
+   device on a vmnet network. With `--net none` no network device is attached.
 4. `start()` boots the VM. The kernel command line is
    `console=hvc0 tsc=reliable panic=0 init=/sbin/vminitd ro rootfstype=ext4 root=/dev/vda`.
 5. `vminitd` mounts the rootfs, sets up the container's mount namespace, and
@@ -97,11 +98,37 @@ boundary is exactly:
 
 - vsock, to `vminitd`, for control and stdio
 - virtiofs shares you pass with `--mount`
-- nothing else. There is no NIC, no serial console to a pty, no clipboard.
+- with `--net nat` (the CLI default) or `host-only`, one virtio-net NIC on a
+  vmnet network
+- nothing else. There is no serial console to a pty, no clipboard.
 
-This is why the default is "no network". Adding egress is a deliberate act,
-and the design routes it through a host-side proxy so the policy lives outside
-the guest's reach. See [design.md](design.md).
+## Networks
+
+`--net` names a `NetMode` (HakoCore). `none` attaches no NIC. `host-only`
+creates a vmnet host-mode network inside the VM's own process. `nat:NAME`
+joins a vmnet shared-mode network held by one background `hako _net-hold NAME`
+process per network:
+
+1. The first run that needs `nat:default` starts its holder (under
+   `~/.hako/run/net/.create.lock`, so two runs start it once). Other names come
+   from `hako network create`.
+2. The holder creates the network on a free /24 (192.168.100.0 to
+   192.168.127.0, or `--subnet`), and listens on `~/.hako/run/net/NAME.sock`.
+3. A VM process sends `join`. The holder replies with the bytes of
+   `vmnet_network_copy_serialization`, the next free address and the gateway.
+   The VM process rebuilds the network with
+   `vmnet_network_create_with_serialization`; no XPC connection is involved.
+4. The VM process keeps the connection open while the VM runs. When it closes,
+   also by a crash, the address goes back to the pool.
+
+The holder ignores SIGTERM, SIGINT and SIGHUP. If it dies anyway, its network
+goes with it, and the VMs on it lose their network. `hako network ls` and
+`hako gc` remove its files; the next run that needs the network starts a new
+holder on another subnet, because vmnet keeps the old one while VMs use it.
+
+Egress policy (hostname allowlists through a host-side stack) is planned so
+the policy lives outside the guest's reach. See [design.md](design.md) and
+[srs-network-modes.md](srs-network-modes.md).
 
 ## Signing
 

@@ -39,7 +39,7 @@ def main():
         assert o["permissionDecision"] == "allow"
         assert argv[:2] == [hako, "run"] and argv[-3:] == ["/bin/sh", "-c", "echo 'a b' \"$HOME\""], argv
         assert argv[argv.index("--mount") + 1] == f"{proj}:{proj}" and argv[argv.index("--cwd") + 1] == proj
-        assert argv[argv.index("--timeout") + 1] == "27" and "--network" not in argv
+        assert argv[argv.index("--timeout") + 1] == "27" and "--network" not in argv and argv[argv.index("--net") + 1] == "none"
         assert o["updatedInput"]["description"] == "d" and o["updatedInput"]["timeout"] == 30000
 
         # A command run from a subdirectory still sees the whole project.
@@ -71,7 +71,7 @@ def main():
         up, ex = o["updatedInput"]["command"].split(" && ")
         up, ex = shlex.split(up), shlex.split(ex)
         assert o["permissionDecision"] == "ask"
-        assert up[1] == "up" and up[2].startswith("cc-") and "--ensure" in up and "--network" in up and f"{proj}:{proj}:ro" in up
+        assert up[1] == "up" and up[2].startswith("cc-") and "--ensure" in up and "--network" in up and "--net" not in up and f"{proj}:{proj}:ro" in up
         assert ex[1] == "exec" and ex[2] == up[2] and "--timeout" not in ex and ex[-3:] == ["/bin/sh", "-c", "ls"]
         o = run(bash("ls", proj), HAKO_FROM="py-deps", HAKO_IMAGE="ignored", **E)
         argv = shlex.split(o["updatedInput"]["command"])

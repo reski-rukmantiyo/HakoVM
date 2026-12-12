@@ -1,6 +1,6 @@
 # SRS: network modes (`--net`)
 
-Status: draft. Scope: guest networking for `hako run`, `hako up` and
+Status: phase 1 (3.1) and MCP/hook (3.2) implemented; phases 2 to 4 open. Scope: guest networking for `hako run`, `hako up` and
 `hako mcp`, in four phases. Design background: the "HakoVM network modes
 design" note (decisions of 12 December 2026).
 
@@ -68,7 +68,9 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
   `net` argument gets `none`. The Claude Code hook gets `none`.
 - **FR-13.** `hako mcp --allow-net MODES` (comma-separated, from `nat`,
   `internal`, `egress`) replaces `--allow-network`. `--allow-network` stays as
-  an alias for `--allow-net nat`.
+  an alias for `--allow-net nat`. `nat:NAME` in the list allows that NAT
+  network only; a call asking for plain `nat` gets the first NAT network
+  listed. This lets the operator keep model-driven VMs off `nat:default`.
 - **FR-14.** MCP tools accept `net` as a string. `network: true` maps to
   `nat:default`. A mode not in `--allow-net` is refused.
 - **FR-15.** `host-only` and `bridged` are never accepted from MCP clients,
@@ -118,9 +120,10 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
 - **DR-1.** `Holders.Meta` gains `net: String?`. The old `network: Bool` is
   still read so that meta files from an older holder decode; `network: true`
   reads as `nat:default`.
-- **DR-2.** Each network has `~/.hako/run/net-NAME.json` (mode, subnet,
-  holder pid, created) and a socket `~/.hako/run/net-NAME.sock`. Written
-  through tmp + rename.
+- **DR-2.** Each network has `~/.hako/run/net/NAME.json` (mode, subnet,
+  holder pid, created) and a socket `~/.hako/run/net/NAME.sock`. Written
+  through tmp + rename. The files are in a subdirectory, not at
+  `run/net-NAME.*`, because a sandbox named `net-NAME` owns those names.
 - **DR-3.** Network names follow the commit-name rule: one path segment of
   `[A-Za-z0-9._-]`.
 - **DR-4.** Egress profiles are files under `~/.hako/egress/PROFILE.json`
@@ -153,7 +156,13 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
 
 1. Can an unsigned CLI pass `vmnet_network_copy_serialization` to another
    process through an anonymous XPC endpoint? FR-7 depends on it; without it,
-   the NAT holder needs a launchd agent.
+   the NAT holder needs a launchd agent. **Answered: no XPC is needed.** The
+   serialization is an XPC dictionary holding one 120-byte data value. Another
+   ad-hoc-signed process rebuilds the network from those bytes, sent over a
+   Unix socket, with `vmnet_network_create_with_serialization`. The network
+   lives as long as the process that created it: if the holder dies, its
+   members lose their network, and vmnet will not reuse the subnet while they
+   run.
 2. Switch throughput against vmnet NAT, recorded in `docs/performance.md`.
 
 ## 6. Acceptance

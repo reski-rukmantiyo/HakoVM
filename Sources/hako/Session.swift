@@ -6,6 +6,7 @@ import Darwin
 import Foundation
 import HakoCore
 import Logging
+import vmnet
 
 /// Everything that defines one sandbox VM.
 struct SandboxSpec: Sendable, Codable {
@@ -20,7 +21,9 @@ struct SandboxSpec: Sendable, Codable {
     /// larger value grows the clone on the host before boot.
     var fsSizeMiB: UInt64? = nil
     var mounts: [MountSpec] = []
-    var network = false
+    /// What the guest's network interface is connected to. The CLI defaults to
+    /// `nat:default`; the spec itself, and so MCP, to `none`.
+    var net: NetMode = .none
     var lean = false
     var kernelArgs: [String] = []
     var kernel: String? = nil
@@ -52,6 +55,7 @@ struct SandboxSpec: Sendable, Codable {
         }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
+        try net.requireBuilt()
         if systemd && lean { throw HakoError("--systemd cannot be combined with --lean: systemd needs /sys and cgroups, which a lean guest does not mount") }
     }
 }
@@ -109,6 +113,8 @@ actor Session {
     private let vm: (any VirtualMachineInstance)?
     /// Whether this session registered writable shares with `ShareRegistry`.
     private let joinedShares: Bool
+    /// The VM's address on a NAT network, given back once the VM has stopped.
+    private let lease: NetLease?
     private var seq = 0
     private var stopped = false
     /// Set when the VM had to be stopped at the hypervisor because the guest stopped answering.
@@ -117,9 +123,10 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, notes: [String]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, lease: NetLease?, notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
         self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.joinedShares = joinedShares
+        self.lease = lease
         self.notes = notes
     }
 
@@ -127,9 +134,26 @@ actor Session {
     static func start(_ spec: SandboxSpec, idPrefix: String = "hako") async throws -> Session {
         try spec.validate()
         let log = Env.makeLogger(verbose: spec.verbose)
-        trace("manager init")
-        var mgr = try await Env.manager(logger: log, extraKernelArgs: spec.kernelArgs, network: spec.network, kernelOverride: spec.kernel)
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
+        trace("network \(spec.net)")
+        var lease: NetLease? = nil
+        let network: Network?
+        switch spec.net {
+        case .none: network = nil
+        case .hostOnly: network = try VmnetNetwork(mode: .VMNET_HOST_MODE)
+        case .nat(let name):
+            let l = try await blocking { try NetLease.join(name, sandbox: id) }
+            lease = l
+            network = l.network
+        case .internal, .egress, .bridged:
+            try spec.net.requireBuilt()
+            network = nil
+        }
+        // Until the VM is up, any failure gives the address back.
+        var keepLease = false
+        defer { if !keepLease { lease?.close() } }
+        trace("manager init")
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: spec.kernelArgs, network: network, kernelOverride: spec.kernel)
         let fm = FileManager.default
 
         trace("resolve image")
@@ -183,7 +207,7 @@ actor Session {
             // The VM gets the requested memory plus room for the guest kernel and agent.
             let overhead: UInt64 = spec.lean ? 32 : 128
             let vmRes = VMResources(cpus: spec.cpus, memoryInBytes: (spec.memoryMiB + overhead) * 1_048_576)
-            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
+            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.net != .none, vm: vmRes) { cfg in
                 cfg.cpus = spec.cpus
                 cfg.memoryInBytes = spec.memoryMiB * 1_048_576
                 cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
@@ -245,8 +269,9 @@ actor Session {
             // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
             let vm = try? await container.withVirtualMachineInstance { $0 }
             keepDir = true
+            keepLease = true
             return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                           container: container, runfs: runfs, vm: vm, joinedShares: joined, notes: notes)
+                           container: container, runfs: runfs, vm: vm, joinedShares: joined, lease: lease, notes: notes)
         } catch {
             // Guest code may already have run (an init, the systemd probe): stop the VM
             // within a bound, then leave the shares so their clean-up runs.
@@ -258,6 +283,7 @@ actor Session {
                 }
             }
             try? mgr.delete(id)
+            if !stopped { lease?.park(); keepLease = true }
             if joined && stopped {
                 let r = await blocking { ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path) }
                 for p in r.restoredPaths + r.gitControl { warn("protected path put back: \(p)") }
@@ -451,6 +477,8 @@ actor Session {
             if r.value == nil { await hardStop() }
         }
         let vmGone = !vmStopFailed
+        // A VM that may still run keeps its address until this process exits.
+        if vmGone { lease?.close() } else { lease?.park() }
         // Clean up the shares once the VM is gone and no other sandbox uses them. If
         // the VM could not be confirmed stopped, the clean-up waits for this process
         // to exit (the share watcher does it then).
