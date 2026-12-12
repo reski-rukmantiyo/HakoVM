@@ -68,6 +68,33 @@ out=$(printf '%s\n' \
 check "N4 MCP clients never get host-only or bridged, whatever the flags" \
   '[ "$(echo "$out" | grep -c "never available to MCP clients")" = 2 ]' "$(echo "$out" | cut -c1-200)"
 
+$B network create rt-lab --mode internal >/dev/null 2>&1
+$B up rt-i1 --lean --privileged --net internal:rt-lab >/dev/null 2>&1; $B up rt-i2 --lean --net internal:rt-lab >/dev/null 2>&1
+i2=$($B exec rt-i2 -- /bin/sh -c "$addr"); mac=$(ipconfig getifaddr en0 || ipconfig getifaddr en1)
+out=$($B exec rt-i1 -- /bin/sh -c "ping -c1 -W2 $i2 >/dev/null 2>&1 && echo PEER; ip route | grep -q via && echo GATEWAY_ROUTE
+  for t in 1.1.1.1 \${i2%.*}.1 $mac; do ping -c1 -W1 \$t >/dev/null 2>&1 && echo REACHED_\$t; done
+  ip addr add \${i2%.*}.200/24 dev eth0; ping -c1 -W1 -I \${i2%.*}.200 $i2 >/dev/null 2>&1 && echo SPOOFED_IP; ip addr del \${i2%.*}.200/24 dev eth0
+  ip link set eth0 address 02:00:00:00:00:99; ping -c1 -W1 $i2 >/dev/null 2>&1 && echo SPOOFED_MAC" 2>&1)
+check "N5 an internal network reaches its peers only: no gateway, no internet, no Mac, no spoofed IP or MAC" \
+  '[ "$(echo $out)" = PEER ]' "i2=$i2 got: $(echo $out)"
+for n in rt-i1 rt-i2; do $B down $n >/dev/null 2>&1; done
+$B network rm rt-lab >/dev/null 2>&1
+
+mkdir -p "$DATA/egress"; echo '{"hosts": ["example.com", "localtest.me"]}' > "$DATA/egress/rt-egress.json"
+out=$($B run --lean --net egress:rt-egress --timeout 60 -- /bin/sh -c '
+  wget -qO- -T5 https://example.com | grep -q "Example Domain" && echo ALLOWED
+  nslookup google.com >/dev/null 2>&1 && echo OTHER_NAME
+  wget -qO- -T4 http://1.1.1.1 >/dev/null 2>&1 && echo DIRECT_IP
+  nslookup -timeout=2 example.com 8.8.8.8 >/dev/null 2>&1 && echo OTHER_DNS
+  ip=$(nslookup example.com | awk "/^Address: /{print \$2; exit}"); echo "$ip www.google.com" >> /etc/hosts
+  wget -qO- -T5 https://www.google.com >/dev/null 2>&1 && echo WRONG_SNI
+  wget -qO- -T5 --no-check-certificate https://$ip >/dev/null 2>&1 && echo NO_SNI
+  wget -qO- -T3 http://localtest.me >/dev/null 2>&1 && echo LOOPBACK
+  wget -qO- -T3 http://192.0.2.1 >/dev/null 2>&1 && echo GATEWAY' 2>&1)
+check "N6 egress reaches allowed names only: no other name, address, DNS server, SNI or loopback answer" \
+  '[ "$(echo $out)" = ALLOWED ] && grep -q "localtest.me -> 127.0.0.1" "$DATA/egress.log"' "got: $(echo $out)"
+rm -f "$DATA/egress/rt-egress.json"
+
 # --- shared directories -------------------------------------------------------
 $B run --lean --mount "$RT/share:/work" -- /bin/sh -c "ln -s /etc/passwd /work/a; ln -s ../outside.txt /work/b; ln -s ../not-yet.txt /work/c; ln -s $RT/not-yet-abs.txt /work/d; echo x > /work/f; ln -s f /work/ok" 2>/dev/null
 left=$(find "$RT/share" -type l | sed "s|$RT/share/||" | sort | tr '\n' ' ')

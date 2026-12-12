@@ -83,6 +83,26 @@ gantt
     stop VM, clean share :285, 300
 ```
 
+## Network modes
+
+Boot is the same in every mode: p50 255–300 ms for `none`, `nat`,
+`internal` and `egress` (`hako bench`, 3 runs each). `nat` stops in about
+35 ms against 8 ms for the others: the VM process gives its address back to
+the network's holder.
+
+Throughput between two VMs, 200 MB over `nc` (3 runs, receiver byte count
+checked):
+
+| Network | Throughput |
+|---|---|
+| `nat` (vmnet) | 1.1–1.3 GB/s |
+| `internal` (hako's switch, one thread per port) | 430–740 MB/s |
+
+Through `egress`, a 50 MB HTTPS download ran at 10.5 MB/s against 10.4 MB/s
+through `nat`, three runs each. Both were limited by the test machine's
+internet link, so the gateway's own ceiling is higher than that and not
+measured yet.
+
 ## Running many at once
 
 Each VM is its own process tree and its own clone of the disk, so runs do not

@@ -7,15 +7,19 @@ import HakoCore
 import vmnet
 import XPC
 
-// Named NAT networks. Each one is a vmnet shared-mode network created and held
-// by one background `hako _net-hold NAME` process, which also hands out the
-// guest addresses. A VM process connects to the holder's socket, gets the
-// network's serialization and an address, and keeps the connection open for
-// the VM's life: the address goes back to the pool when the connection
-// closes, which a crash does too.
+// Named networks. Each one is held by a background `hako _net-hold NAME`
+// process, which also hands out the guest addresses. A VM process connects to
+// the holder's socket, gets an address, and keeps the connection open for the
+// VM's life: the address goes back to the pool when the connection closes,
+// which a crash does too.
 //
-// vmnet_network_create_with_serialization rebuilds the network in the VM's
-// process from the serialization's bytes, so no XPC connection is needed.
+// A NAT network is a vmnet shared-mode network. The holder creates it and
+// sends its serialization; vmnet_network_create_with_serialization rebuilds it
+// in the VM's process, so no XPC connection is needed.
+//
+// An internal network is a userspace switch in the holder (SwitchPlane). The
+// holder sends the VM one end of a datagram socket pair with the reply and
+// keeps the other end as the VM's port.
 
 enum Networks {
     /// Not `run/net-NAME.*`: a sandbox named `net-NAME` would own those names.
@@ -73,7 +77,7 @@ enum Networks {
 
     /// Starts a holder for `name`. Call inside `withCreateLock`.
     @discardableResult
-    static func start(_ name: String, subnet: IPv4Subnet?) throws -> Meta {
+    static func start(_ name: String, subnet: IPv4Subnet?, mode: NetMode.Kind = .nat) throws -> Meta {
         let live = list().live
         if live.contains(where: { $0.name == name }) { throw HakoError("a network named \(name) already exists") }
         // The Mac's own networks too: a /24 its LAN uses would take that LAN's route.
@@ -86,7 +90,8 @@ enum Networks {
         // whose holder died. A chosen subnet then moves on to the next free one.
         for attempt in 1...8 {
             let chosen = try subnet ?? IPv4Subnet.pick(avoiding: used)
-            let o = try Holders.spawnDetached([exe, "_net-hold", name, "--subnet", chosen.description], log: try path(name, "log"), what: "network \(name)")
+            let o = try Holders.spawnDetached([exe, "_net-hold", name, "--subnet", chosen.description, "--mode", mode.rawValue],
+                                              log: try path(name, "log"), what: "network \(name)")
             guard let e = o["error"] as? String else { break }
             if subnet != nil || attempt == 8 || o["subnetInUse"] as? Bool != true { throw HakoError(e) }
             used.append(chosen)
@@ -114,57 +119,85 @@ enum Networks {
 
     /// Asks a holder one question and returns its reply.
     static func request(_ name: String, _ req: [String: Any]) throws -> [String: Any] {
-        guard let fd = try Holders.connect(path: socketPath(name)) else { throw HakoError("no NAT network named \(name)") }
+        guard let fd = try Holders.connect(path: socketPath(name)) else { throw HakoError("no network named \(name)") }
         defer { close(fd) }
         guard LineWriter(fd: fd).send(req) else { throw HakoError("network \(name) closed the connection") }
         return try readReply(fd, name: name)
     }
 
     static func readReply(_ fd: Int32, name: String) throws -> [String: Any] {
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var line = Data()
-        var b: UInt8 = 0
-        while true {
-            let n = read(fd, &b, 1)
-            if n < 0 && errno == EINTR { continue }
-            if n <= 0 { throw HakoError("network \(name) went away before answering") }
-            if b == 0x0A { break }
-            line.append(b)
-            if line.count > 1 << 16 { throw HakoError("network \(name) sent an oversized reply") }
-        }
-        guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { throw HakoError("network \(name) sent a malformed reply") }
-        if let e = o["error"] as? String { throw HakoError(e) }
+        let (o, fds) = try readReply(fd, name: name, accepting: 0)
+        _ = fds
         return o
+    }
+
+    /// One reply line, with up to `accepting` descriptors sent along; extra ones are closed.
+    static func readReply(_ fd: Int32, name: String, accepting: Int) throws -> ([String: Any], [Int32]) {
+        let line: Data, fds: [Int32]
+        do { (line, fds) = try FDPass.receiveLine(fd) } catch { throw HakoError("network \(name) went away before answering") }
+        fds.dropFirst(accepting).forEach { close($0) }
+        let kept = Array(fds.prefix(accepting))
+        do {
+            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { throw HakoError("network \(name) sent a malformed reply") }
+            if let e = o["error"] as? String { throw HakoError(e) }
+            return (o, kept)
+        } catch {
+            kept.forEach { close($0) }
+            throw error
+        }
     }
 }
 
-/// One VM's place on a NAT network. The address is the VM's until `close`, or until this process exits.
-final class NetLease: @unchecked Sendable {
+/// One VM's place on a named network. The address is the VM's until `close`, or until this process exits.
+final class NetLease: NetAttachment, @unchecked Sendable {
     private var fd: Int32
+    /// The VM's end of an internal network's frame socket.
+    private var frames: Int32
     private let lock = NSLock()
-    let network: LeasedNetwork
+    /// For a NAT network: what to hand ContainerManager.
+    let network: LeasedNetwork?
+    /// For an internal network: the NIC to put in the container's configuration.
+    let nic: FileHandleNIC?
 
-    private init(fd: Int32, network: LeasedNetwork) { self.fd = fd; self.network = network }
+    private init(fd: Int32, frames: Int32 = -1, network: LeasedNetwork?, nic: FileHandleNIC?) {
+        self.fd = fd; self.frames = frames; self.network = network; self.nic = nic
+    }
 
-    /// Joins NAT network `name`, starting `default` first if it is not running.
-    static func join(_ name: String, sandbox id: String) throws -> NetLease {
+    /// Joins network `mode` (`nat:NAME` or `internal:NAME`), starting `nat:default` first if it is not running.
+    static func join(_ mode: NetMode, sandbox id: String) throws -> NetLease {
+        let name: String
+        switch mode {
+        case .nat(let n), .internal(let n): name = n
+        default: throw HakoError("network mode \(mode) has no shared network")
+        }
         try Networks.prepareDir()
-        if name == NetMode.defaultNatName {
+        if mode == .nat(NetMode.defaultNatName) {
             try Networks.withCreateLock {
                 if !Networks.list().live.contains(where: { $0.name == name }) { try Networks.start(name, subnet: nil) }
             }
         }
         guard let fd = try Holders.connect(path: Networks.socketPath(name)) else {
-            throw HakoError("no NAT network named \(name). Create it with `hako network create \(name) --mode nat`; list with `hako network ls`.")
+            throw HakoError("no network named \(name). Create it with `hako network create \(name) --mode \(mode.kind.rawValue)`; list with `hako network ls`.")
         }
         do {
-            guard LineWriter(fd: fd).send(["op": "join", "id": id]) else { throw HakoError("network \(name) closed the connection") }
-            let o = try Networks.readReply(fd, name: name)
-            var tv = timeval(tv_sec: 0, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            guard let b64 = o["serialization"] as? String, let bytes = Data(base64Encoded: b64),
-                  let addr = o["address"] as? String, let prefix = o["prefix"] as? Int, let gw = o["gateway"] as? String else {
+            guard LineWriter(fd: fd).send(["op": "join", "id": id, "mode": mode.kind.rawValue]) else { throw HakoError("network \(name) closed the connection") }
+            let (o, fds) = try Networks.readReply(fd, name: name, accepting: 1)
+            guard let addr = (o["address"] as? String).flatMap(IPv4Subnet.address), let prefix = o["prefix"] as? Int else {
+                fds.forEach { Darwin.close($0) }
+                throw HakoError("network \(name) sent an incomplete reply")
+            }
+            if case .internal = mode {
+                guard let frames = fds.first, let mac = o["mac"] as? String, let m = MACAddress48(macBytes(mac)) else {
+                    fds.forEach { Darwin.close($0) }
+                    throw HakoError("network \(name) sent no frame socket")
+                }
+                do {
+                    let nic = try FileHandleNIC(fd: frames, address: addr, prefix: prefix, gateway: nil, mac: m)
+                    return NetLease(fd: fd, frames: frames, network: nil, nic: nic)
+                } catch { Darwin.close(frames); throw error }
+            }
+            fds.forEach { Darwin.close($0) }
+            guard let b64 = o["serialization"] as? String, let bytes = Data(base64Encoded: b64), let gw = o["gateway"] as? String else {
                 throw HakoError("network \(name) sent an incomplete reply")
             }
             let dict = xpc_dictionary_create(nil, nil, 0)
@@ -173,19 +206,22 @@ final class NetLease: @unchecked Sendable {
             guard let ref = vmnet_network_create_with_serialization(dict, &status), status == .VMNET_SUCCESS else {
                 throw HakoError("could not attach to network \(name) (vmnet status \(status.rawValue))")
             }
-            let iface = VmnetNetwork.Interface(reference: ref, ipv4Address: try CIDRv4("\(addr)/\(prefix)"),
+            let iface = VmnetNetwork.Interface(reference: ref, ipv4Address: try CIDRv4("\(IPv4Subnet.format(addr))/\(prefix)"),
                                                ipv4Gateway: try IPv4Address(gw))
-            return NetLease(fd: fd, network: LeasedNetwork(interface: iface))
+            return NetLease(fd: fd, network: LeasedNetwork(interface: iface), nic: nil)
         } catch {
             Darwin.close(fd)
             throw error
         }
     }
 
+    static func macBytes(_ s: String) -> [UInt8] { s.split(separator: ":").compactMap { UInt8($0, radix: 16) } }
+
     /// Gives the address back. Call once the VM has stopped.
     func close() {
         lock.withLock {
             if fd >= 0 { Darwin.close(fd); fd = -1 }
+            if frames >= 0 { Darwin.close(frames); frames = -1 }
         }
     }
 
@@ -193,7 +229,19 @@ final class NetLease: @unchecked Sendable {
     func park() { Self.parked.withLock { $0.append(self) } }
     private static let parked = NSLockBox<[NetLease]>([])
 
-    deinit { if fd >= 0 { Darwin.close(fd) } }
+    deinit {
+        if fd >= 0 { Darwin.close(fd) }
+        if frames >= 0 { Darwin.close(frames) }
+    }
+}
+
+/// Network state a session holds while its VM runs: a lease on a named
+/// network, or an egress gateway.
+protocol NetAttachment: AnyObject, Sendable {
+    /// Releases it. Call once the VM has stopped.
+    func close()
+    /// Keeps it until this process exits: for a VM that may still be running.
+    func park()
 }
 
 /// A `Network` with one interface, allocated by a NAT network's holder.
@@ -203,11 +251,12 @@ struct LeasedNetwork: Network {
     func releaseInterface(_ id: String) throws {}
 }
 
-/// The background process behind one NAT network. Not for direct use.
+/// The background process behind one named network. Not for direct use.
 struct NetHold: AsyncParsableCommand {
     static let configuration = CommandConfiguration(commandName: "_net-hold", shouldDisplay: false)
     @Argument var name: String
     @Option(name: .long) var subnet: String
+    @Option(name: .long) var mode: String = "nat"
 
     func run() async throws {
         signal(SIGPIPE, SIG_IGN)
@@ -215,9 +264,12 @@ struct NetHold: AsyncParsableCommand {
         func fail(_ message: String) -> ExitCode { ready.send(["error": message]); return ExitCode(125) }
         let holdPath: String, sockPath: String
         let subnet: IPv4Subnet
+        let kind: NetMode.Kind
         do {
             holdPath = try Networks.path(name, "hold"); sockPath = try Networks.socketPath(name)
             subnet = try IPv4Subnet.parse(self.subnet)
+            guard let k = NetMode.Kind(rawValue: mode), [.nat, .internal].contains(k) else { throw HakoError("unknown network mode \(mode)") }
+            kind = k
         } catch { throw fail(String(describing: error)) }
         let hold = open(holdPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         var locked = false
@@ -232,21 +284,21 @@ struct NetHold: AsyncParsableCommand {
         let serialization: Data
         let listener: Int32
         do {
-            serialization = try Self.createNetwork(subnet)
+            serialization = kind == .nat ? try Self.createNetwork(subnet) : Data()
         } catch {
             ready.send(["error": String(describing: error), "subnetInUse": true])
             throw ExitCode(125)
         }
         do {
             listener = try Holders.listen(sockPath)
-            let meta = Networks.Meta(name: name, mode: NetMode.Kind.nat.rawValue, subnet: subnet.description, pid: getpid(), created: Date())
+            let meta = Networks.Meta(name: name, mode: kind.rawValue, subnet: subnet.description, pid: getpid(), created: Date())
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
             try enc.encode(meta).write(to: URL(fileURLWithPath: try Networks.path(name, "json")), options: .atomic)
         } catch { throw fail(String(describing: error)) }
         ready.send(["ok": true, "subnet": subnet.description])
         let devnull = open("/dev/null", O_WRONLY); dup2(devnull, STDOUT_FILENO); close(devnull)
 
-        let holder = NetHolder(name: name, subnet: subnet, serialization: serialization)
+        let holder = NetHolder(name: name, kind: kind, subnet: subnet, serialization: serialization)
         for sig in [SIGTERM, SIGINT, SIGHUP] { signal(sig, SIG_IGN) }
         let accept = Thread {
             while true {
@@ -290,14 +342,18 @@ struct NetHold: AsyncParsableCommand {
 
 actor NetHolder {
     let name: String
+    let kind: NetMode.Kind
     let subnet: IPv4Subnet
     let serialization: Data
+    /// The switch, for an internal network.
+    let plane: SwitchPlane?
     private var pool: AddressPool
     private var nextLease = 0
     private var stopping = false
 
-    init(name: String, subnet: IPv4Subnet, serialization: Data) {
-        self.name = name; self.subnet = subnet; self.serialization = serialization
+    init(name: String, kind: NetMode.Kind, subnet: IPv4Subnet, serialization: Data) {
+        self.name = name; self.kind = kind; self.subnet = subnet; self.serialization = serialization
+        self.plane = kind == .internal ? SwitchPlane() : nil
         self.pool = AddressPool(subnet: subnet)
     }
 
@@ -326,7 +382,23 @@ actor NetHolder {
         do {
             switch req["op"] as? String {
             case "join":
+                let asked = req["mode"] as? String ?? NetMode.Kind.nat.rawValue
+                guard asked == kind.rawValue else {
+                    throw HakoError("network \(name) is a\(kind == .internal ? "n" : "") \(kind.rawValue) network, not \(asked); use --net \(kind.rawValue):\(name)")
+                }
                 let (lease, addr) = try await join()
+                if let plane {
+                    let pair: (vm: Int32, plane: Int32)
+                    do { pair = try FramePair.make() } catch { await leave(lease); throw error }
+                    let mac = MACAddress48.local(addr)
+                    plane.add(lease, .init(mac: mac, ip: addr), fd: pair.plane)
+                    let sent = FDPass.send(fd, ["address": IPv4Subnet.format(addr), "prefix": subnet.prefix, "mac": mac.description], passing: pair.vm)
+                    close(pair.vm)
+                    if sent { while await lines.next() != nil {} }
+                    plane.remove(lease)
+                    await leave(lease)
+                    return
+                }
                 out.send(["serialization": serialization.base64EncodedString(), "address": IPv4Subnet.format(addr),
                           "prefix": subnet.prefix, "gateway": IPv4Subnet.format(subnet.gateway)])
                 // The member holds the connection for the VM's life.
@@ -347,13 +419,13 @@ actor NetHolder {
 }
 
 struct NetworkCommand: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(commandName: "network", abstract: "Create, list or remove named NAT networks",
+    static let configuration = CommandConfiguration(commandName: "network", abstract: "Create, list or remove named networks",
                                                     subcommands: [Create.self, List.self, Remove.self], defaultSubcommand: List.self)
 
     struct Create: AsyncParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Create a named network; VMs join it with --net nat:NAME")
+        static let configuration = CommandConfiguration(abstract: "Create a named network; VMs join it with --net nat:NAME or --net internal:NAME")
         @Argument(help: "Network name (letters, digits, . - _)") var name: String
-        @Option(name: .long, help: "Network mode. Only nat is available in this version.") var mode: String = "nat"
+        @Option(name: .long, help: "nat: internet, the Mac, and the other VMs on it. internal: only the other VMs on it.") var mode: String = "nat"
         @Option(name: .long, help: "IPv4 subnet, e.g. 192.168.120.0/24. Default: the first free /24 from 192.168.100.0.") var subnet: String?
 
         func run() async throws {
@@ -362,9 +434,8 @@ struct NetworkCommand: AsyncParsableCommand {
                 guard let kind = NetMode.Kind(rawValue: mode), [.nat, .internal].contains(kind) else {
                     throw HakoError("--mode takes nat or internal, not '\(mode)'")
                 }
-                guard kind == .nat else { throw HakoError("network mode \(mode) is not available in this version of hako") }
                 let subnet = try self.subnet.map(IPv4Subnet.parse)
-                let m = try Networks.withCreateLock { try Networks.start(name, subnet: subnet) }
+                let m = try Networks.withCreateLock { try Networks.start(name, subnet: subnet, mode: kind) }
                 print("\(m.name)\t\(m.mode)\t\(m.subnet)")
             }
         }

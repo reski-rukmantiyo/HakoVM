@@ -47,6 +47,8 @@ Controls only count when the host enforces them. The ones hako relies on:
 | A `:ro` share cannot be written | Virtualization.framework (the share is read-only on the host side, not just mounted read-only in the guest) |
 | No network with `--net none` (CLI) or without `--allow-net` (MCP) | no network device is attached |
 | VMs on different NAT networks, and host-only VMs, cannot reach each other | vmnet, on the host |
+| An internal network has no route out, and a VM on it can only send from its own MAC and address | hako's switch, on the host |
+| An egress VM reaches only addresses DNS returned for allowed names; TLS must name one of them | hako's gateway, on the host |
 | MCP clients never get `host-only` or `bridged` | hako, before any VM starts |
 | Timeouts | host-side deadline, then a stop at the hypervisor |
 | Captured output is bounded | hako, on the host |
@@ -196,6 +198,8 @@ Each was reproduced against 0.4.0 in a VM before it was fixed.
 | N2 | From `host-only`, reach another host-only VM or the internet | Neither. The gateway (the Mac) answers. |
 | N3 | Get a network from MCP without asking, or `nat` without `--allow-net nat` | No network card; the request is refused. |
 | N4 | Ask MCP for `host-only` or `bridged` | Refused whatever the server's flags. |
+| N5 | From `internal`, reach the internet, the gateway or the Mac; send from another IP or MAC | None of it. Only the peers on the same internal network answer. |
+| N6 | From `egress`, resolve another name, connect to an address directly, use another DNS server, send a TLS server name the address was not resolved for, or use a listed name that resolves to 127.0.0.1 | All refused and logged. The listed name works over HTTP and HTTPS. |
 | G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | No connection. Only the framework's agent port is wired. |
 | G5 | Fill the guest disk past its size | Stops at `--fs-size`. The host file is sparse. |
 | G6 | Fork bomb plus CPU spin under `--timeout` | Stopped at the timeout (4.3 s for a 4 s limit), reported as a timeout. |
@@ -216,9 +220,22 @@ forwarded unless you pass `--env`.
   `127.0.0.1` are not reachable. Pass `--net none` for untrusted work, or give
   untrusted VMs a NAT network of their own (`hako network create`). For MCP,
   `--allow-net nat:NAME` confines every tool call to that network; plain
-  `--allow-net nat` puts model-driven VMs on `nat:default` with the CLI's. Hostname
-  allowlists (`egress`) are planned. Until then: install with network, commit,
-  run with `--net none`.
+  `--allow-net nat` puts model-driven VMs on `nat:default` with the CLI's.
+  `egress:PROFILE` limits a guest to the host names you list.
+- **Egress checks names and addresses, not content.** A listed name on a shared
+  CDN address reaches other sites at that address too. Plain HTTP can send any
+  `Host` header there; the gateway cannot see it. Set `"tlsOnly": true` in the
+  profile to refuse connections that do not start with a TLS ClientHello. Even
+  then the gateway sees the TLS server name, not the HTTP `Host` header inside
+  the encrypted stream, so domain fronting works wherever the CDN allows it, and
+  Encrypted ClientHello hides the real name. A ClientHello split over several
+  TLS records is refused. A listed name that resolves to a LAN address is
+  reached; loopback, the Mac's own addresses and live vmnet subnets are not.
+  An address stays allowed for the VM's life once DNS returned it (up to 4,096
+  addresses; TTLs are not followed). The profile is read when the VM boots.
+  Only TCP and DNS leave; DNS answers are A records only (no IPv6).
+- **An internal network is shared by every VM on it.** VMs on it reach each
+  other on any port. Give untrusted VMs a network of their own.
 - **Results come from the guest.** A grader, a CI gate or a script that trusts
   `exit 0` or a file the guest wrote is trusting the guest. Compute what
   matters on the host or in a second, clean VM ([RL environments](rl-environments.md)).

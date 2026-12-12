@@ -134,13 +134,31 @@ hako run --net none --mount ~/Downloads/suspicious:/samples:ro -- sh -c 'cd /sam
 | `nat` (CLI default, = `nat:default`) | the internet, services on the Mac that listen on all interfaces, and other VMs on the same NAT network |
 | `nat:NAME` | the same, on a network made with `hako network create NAME`; VMs on different NAT networks cannot reach each other |
 | `host-only` | the Mac only, on a network of its own: not the internet, not other VMs |
+| `internal:NAME` | other VMs on the same internal network, nothing else: no gateway, no Mac, no internet |
+| `egress:PROFILE` | only the host names listed in `~/.hako/egress/PROFILE.json`, over TCP; DNS comes from hako |
 | `none` | nothing; the guest has no network card |
 
 `nat` and `host-only` reach any Mac service listening on all interfaces
 (`0.0.0.0`) through the gateway address. Services bound to `127.0.0.1` stay out
-of reach. Each NAT network is held by one background `hako` process; `hako
-network ls` lists them with their members. `internal`, `egress` and `bridged`
-are planned ([SRS](docs/srs-network-modes.md)) and refused for now.
+of reach. Each NAT or internal network is held by one background `hako`
+process; `hako network ls` lists them with their members.
+
+```bash
+hako network create lab --mode internal       # VMs on it reach each other only
+hako up db --net internal:lab
+hako up app --net internal:lab
+
+mkdir -p ~/.hako/egress
+echo '{"hosts": ["pypi.org", "*.pythonhosted.org"]}' > ~/.hako/egress/pypi.json
+hako run --net egress:pypi --image python:3.12-alpine -- pip install requests
+```
+
+An egress guest gets DNS answers only for the listed names, and connects only
+to addresses those answers returned. For TLS, the server name has to match.
+Loopback, the Mac's own addresses and vmnet subnets are refused even when a
+listed name resolves to them. Plain HTTP to a listed name's address can ask for
+any site sharing that address; `"tlsOnly": true` in the profile refuses it. Refusals are logged to `~/.hako/egress.log`.
+`bridged` is planned ([SRS](docs/srs-network-modes.md)) and refused for now.
 
 ## Dependencies without a network
 

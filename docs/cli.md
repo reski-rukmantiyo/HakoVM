@@ -55,7 +55,7 @@ The Claude Code hook reads its own `HAKO_*` variables. They are listed in
 | `--memory MIB` | `1024` | Memory in MiB |
 | `--fs-size MIB` | `2048` | Rootfs size. The guest cannot use more host disk than this. With `--from`, grows the commit's disk; shrinking is refused |
 | `--mount HOST:GUEST[:ro]` | | Share a host directory. `:ro` is enforced by the host. Repeatable |
-| `--net MODE` | `nat:default` | Guest network: `none`, `nat`, `nat:NAME`, `host-only`. See [Networking](../README.md#networking) |
+| `--net MODE` | `nat:default` | Guest network: `none`, `nat`, `nat:NAME`, `host-only`, `internal:NAME`, `egress:PROFILE`. See [Networking](../README.md#networking) |
 | `--network` | | Same as `--net nat:default`. Kept for older scripts; cannot be combined with `--net` |
 | `--lean` | | Minimal guest mounts and less VM memory overhead. Cannot be combined with `--systemd` |
 | `--privileged` | | All Linux capabilities and no masked or read-only `/proc` paths, e.g. to run dockerd. The VM is still the boundary |
@@ -203,25 +203,31 @@ its commit replaces the result.
 ## hako network
 
 ```
-hako network create NAME [--mode nat] [--subnet CIDR]
+hako network create NAME [--mode nat|internal] [--subnet CIDR]
 hako network ls [--json]
 hako network rm NAME
 ```
 
 | Subcommand | Effect |
 |---|---|
-| `create` | Create a named network. VMs join it with `--net nat:NAME` |
+| `create` | Create a named network. VMs join it with `--net nat:NAME` or `--net internal:NAME` |
 | `ls` | List networks with mode, subnet and member count |
 | `rm` | Remove a network. Refused while a VM is on it |
 
 | Option | Default | Effect |
 |---|---|---|
-| `--mode MODE` | `nat` | Network mode. Only `nat` is available in this version |
+| `--mode MODE` | `nat` | `nat`: the internet, the Mac, and the other VMs on the network. `internal`: only the other VMs on it |
 | `--subnet CIDR` | first free /24 from `192.168.100.0` | IPv4 subnet, prefix /16 to /29. Refused if it overlaps another network. The default skips subnets of the Mac's own interfaces |
 
 `nat:default` is created on first use. A network lasts until `hako network rm`
 or until its holder process dies; `hako gc` removes the files of a dead one.
 VMs on different networks cannot reach each other.
+
+Egress profiles are files, not networks: `~/.hako/egress/PROFILE.json` holds
+`{"hosts": ["example.com", "*.example.org"]}`, and `--net egress:PROFILE` uses
+it. Add `"tlsOnly": true` to refuse connections that are not TLS: without TLS
+the gateway cannot tell which site on a shared address the guest asks for. Each egress VM has a gateway of its own in its hako process. Refused names
+and connections are logged to `~/.hako/egress.log`.
 
 ## hako mcp
 
@@ -236,7 +242,7 @@ no host directory is shared, and only cached images can be used.
 |---|---|---|
 | `--image REF` | `docker.io/library/alpine:3.20` | Default image |
 | `--mount HOST:GUEST[:ro]` | | Share a host directory with every sandbox. Repeatable |
-| `--allow-net LIST` | | Network modes tools may ask for, comma-separated: `nat` (= `nat:default`), `nat:NAME`. A call asking for plain `nat` gets the first NAT network listed. `host-only` and `bridged` are never granted |
+| `--allow-net LIST` | | Network modes tools may ask for, comma-separated: `nat` (= `nat:default`), `nat:NAME`, `internal` (any internal network), `internal:NAME`, `egress` (any profile), `egress:PROFILE`. A call asking for plain `nat` gets the first NAT network listed. `host-only` and `bridged` are never granted |
 | `--allow-network` | | Same as `--allow-net nat` |
 | `--allow-pull` | | Allow images that are not cached. The host then contacts the registry in the image name |
 | `--allow-mount-under DIR` | | Allow tools to share directories under DIR. Repeatable |

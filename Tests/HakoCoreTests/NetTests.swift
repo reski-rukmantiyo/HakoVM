@@ -27,12 +27,10 @@ import Testing
         }
     }
 
-    @Test func onlyPhaseOneModesAreBuilt() throws {
-        for text in ["none", "nat", "nat:x", "host-only"] { try NetMode.parse(text).requireBuilt() }
-        for text in ["internal:x", "egress:p", "bridged:en0"] {
-            let mode = try NetMode.parse(text)
-            #expect(throws: HakoError.self) { try mode.requireBuilt() }
-        }
+    @Test func everyModeButBridgedIsBuilt() throws {
+        for text in ["none", "nat", "nat:x", "host-only", "internal:x", "egress:p"] { try NetMode.parse(text).requireBuilt() }
+        let bridged = try NetMode.parse("bridged:en0")
+        #expect(throws: HakoError.self) { try bridged.requireBuilt() }
     }
 
     @Test func codesAsItsText() throws {
@@ -49,7 +47,7 @@ import Testing
         let a = try NetAllowList(["nat:mcp,internal", "egress", "nat"])
         #expect(a.kinds == [.nat, .internal, .egress] && a.natNetworks == ["mcp", "default"])
         #expect(try NetAllowList([]).isEmpty)
-        for bad in ["host-only", "bridged", "bridged:en0", "none", "nat,bridged", "wifi", "nat:../x", "internal:x"] {
+        for bad in ["host-only", "bridged", "bridged:en0", "none", "nat,bridged", "wifi", "nat:../x", "internal:../x", "egress:"] {
             #expect(throws: HakoError.self, "\(bad)") { try NetAllowList([bad]) }
         }
     }
@@ -71,9 +69,23 @@ import Testing
         #expect(throws: HakoError.self) { try confined.resolve(net: "nat:other", legacy: nil) }
     }
 
+    @Test func bareKindAllowsAnyNameNamedOnlyThose() throws {
+        let any = try NetAllowList(["internal", "egress"])
+        #expect(try any.resolve(net: "internal:x", legacy: nil) == .internal("x"))
+        #expect(try any.resolve(net: "egress:p", legacy: nil) == .egress("p"))
+        let named = try NetAllowList(["internal:lab", "egress:pypi"])
+        #expect(named.kinds == [.internal, .egress])
+        #expect(named.allowed == ["internal:lab", "egress:pypi"])
+        #expect(try named.resolve(net: "internal:lab", legacy: nil) == .internal("lab"))
+        #expect(try named.resolve(net: "egress:pypi", legacy: nil) == .egress("pypi"))
+        for asked in ["internal:other", "egress:other", "nat", "internal", "egress"] {
+            #expect(throws: HakoError.self, "\(asked)") { try named.resolve(net: asked, legacy: nil) }
+        }
+    }
+
     @Test func refusals() throws {
         let all = try NetAllowList(["nat", "internal", "egress"])
-        for asked in ["host-only", "bridged:en0", "internal:x", "egress:p", "wifi"] {
+        for asked in ["host-only", "bridged:en0", "wifi"] {
             #expect(throws: HakoError.self, "\(asked)") { try all.resolve(net: asked, legacy: nil) }
         }
         #expect(throws: HakoError.self) { try NetAllowList([]).resolve(net: "nat", legacy: nil) }

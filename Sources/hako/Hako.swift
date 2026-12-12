@@ -41,7 +41,7 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Share a host directory: host:guest, or host:guest:ro for read-only. Repeatable.") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
-    @Option(name: .long, help: "Guest network: none, nat[:NAME], host-only. Default nat:default, which reaches the internet and Mac services listening on all interfaces.") var net: String?
+    @Option(name: .long, help: "Guest network: none, nat[:NAME], host-only, internal:NAME, egress:PROFILE. Default nat:default, which reaches the internet and Mac services listening on all interfaces.") var net: String?
     @Flag(name: .long, help: "Same as --net nat:default (kept for older scripts)") var network = false
     @Option(name: .long, help: "Boot from a committed rootfs instead of --image") var from: String?
     @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?

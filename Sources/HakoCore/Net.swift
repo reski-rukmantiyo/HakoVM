@@ -32,7 +32,7 @@ public enum NetMode: Equatable, Hashable, Sendable {
     }
 
     /// Modes hako can boot today. The others parse, so that the error names them.
-    public var isBuilt: Bool { [.none, .nat, .hostOnly].contains(kind) }
+    public var isBuilt: Bool { kind != .bridged }
 
     /// `none`, `nat`, `nat:NAME`, `host-only`, `internal:NAME`, `egress:PROFILE`, `bridged:IFACE`.
     public static func parse(_ text: String) throws -> NetMode {
@@ -84,34 +84,48 @@ extension NetMode: Codable {
 
 /// What `hako mcp --allow-net` lets a tool call ask for. `nat` allows `nat:default`;
 /// `nat:NAME` allows that network only, so the operator can keep model-driven VMs
-/// off the network the CLI's own VMs share. `host-only` and `bridged` reach the
-/// Mac or the LAN and are never allowed.
+/// off the network the CLI's own VMs share. `internal` and `egress` allow any
+/// internal network or egress profile; `internal:NAME` and `egress:PROFILE` allow
+/// only the ones named. `host-only` and `bridged` reach the Mac or the LAN and
+/// are never allowed.
 public struct NetAllowList: Equatable, Sendable {
     /// In the order given. A call asking for plain `nat` gets the first.
     public private(set) var natNetworks: [String] = []
-    public private(set) var kinds: Set<NetMode.Kind> = []
+    /// Kinds allowed with any name.
+    public private(set) var anyName: Set<NetMode.Kind> = []
+    /// Names allowed per kind, for `internal:NAME` and `egress:PROFILE`.
+    public private(set) var names: [NetMode.Kind: Set<String>] = [:]
 
     public init(_ items: [String]) throws {
         for item in items.flatMap({ $0.split(separator: ",") }).map({ $0.trimmingCharacters(in: .whitespaces) }) where !item.isEmpty {
-            let mode: NetMode
-            do { mode = try NetMode.parse(item) } catch { mode = .none }
-            switch mode {
+            if let k = NetMode.Kind(rawValue: item), [.internal, .egress].contains(k) {
+                anyName.insert(k)
+                continue
+            }
+            switch try? NetMode.parse(item) {
             case .nat(let name):
                 if !natNetworks.contains(name) { natNetworks.append(name) }
-                kinds.insert(.nat)
-            case .internal, .egress:
-                guard !item.contains(":") else { fallthrough }
-                kinds.insert(mode.kind)
+            case .internal(let name): names[.internal, default: []].insert(name)
+            case .egress(let name): names[.egress, default: []].insert(name)
             default:
-                guard let k = NetMode.Kind(rawValue: item), [.internal, .egress].contains(k) else {
-                    throw HakoError("--allow-net takes nat, nat:NAME, internal or egress, not '\(item)'")
-                }
-                kinds.insert(k)
+                throw HakoError("--allow-net takes nat, nat:NAME, internal, internal:NAME, egress or egress:PROFILE, not '\(item)'")
             }
         }
     }
 
+    public var kinds: Set<NetMode.Kind> {
+        anyName.union(names.keys).union(natNetworks.isEmpty ? [] : [.nat])
+    }
+
     public var isEmpty: Bool { kinds.isEmpty }
+
+    /// The modes in the list, as `--allow-net` would take them.
+    public var allowed: [String] {
+        natNetworks.map { "nat:\($0)" }
+            + [NetMode.Kind.internal, .egress].flatMap { k in
+                anyName.contains(k) ? [k.rawValue] : (names[k] ?? []).sorted().map { "\(k.rawValue):\($0)" }
+            }
+    }
 
     /// The network a tool call gets: `none` unless it asks (`net`, or the older
     /// `network: true`, which means plain `nat`), and only what the list allows.
@@ -132,9 +146,9 @@ public struct NetAllowList: Equatable, Sendable {
             guard natNetworks.contains(name) else {
                 throw HakoError("network mode \(mode) refused: the server was started without --allow-net \(mode)")
             }
-        case .internal, .egress:
-            guard kinds.contains(mode.kind) else {
-                throw HakoError("network mode \(mode) refused: the server was started without --allow-net \(mode.kind.rawValue)")
+        case .internal(let name), .egress(let name):
+            guard anyName.contains(mode.kind) || names[mode.kind]?.contains(name) == true else {
+                throw HakoError("network mode \(mode) refused: the server was started without --allow-net \(mode.kind.rawValue) or \(mode)")
             }
         }
         try mode.requireBuilt()

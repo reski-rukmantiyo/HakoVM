@@ -12,7 +12,7 @@ struct Mcp: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Serve HakoVM as an MCP tool server on stdio")
     @Option(name: .long, help: "Default image") var image: String = Env.defaultImage
     @Option(name: .long, help: "Share a host directory with every sandbox: host:guest[:ro]. Repeatable.") var mount: [String] = []
-    @Option(name: .long, help: "Network modes tools may ask for, comma-separated: nat (= nat:default), nat:NAME, internal, egress. A call asking for plain nat gets the first NAT network listed. Without it, every guest is offline.") var allowNet: [String] = []
+    @Option(name: .long, help: "Network modes tools may ask for, comma-separated: nat (= nat:default), nat:NAME, internal (any internal network), internal:NAME, egress (any egress profile), egress:PROFILE. A call asking for plain nat gets the first NAT network listed. Without it, every guest is offline.") var allowNet: [String] = []
     @Flag(name: .long, help: "Same as --allow-net nat") var allowNetwork = false
     @Flag(name: .long, help: "Allow tools to name images that are not cached. The host then contacts the registry in the image name.") var allowPull = false
     @Option(name: .long, help: "Allow tools to share directories under this host path. Repeatable.") var allowMountUnder: [String] = []
@@ -512,7 +512,7 @@ enum McpTools {
     ] }
 
     static func definitions(_ p: McpPolicy) -> [[String: Any]] {
-        let allowed = p.allowNet.natNetworks.map { "nat:\($0)" } + [NetMode.Kind.internal, .egress].filter(p.allowNet.kinds.contains).map(\.rawValue)
+        let allowed = p.allowNet.allowed
         let net = p.allowNet.kinds.contains(.nat) ? "The guest is offline unless you set net, e.g. net=\"nat\" when the command needs the internet."
             : p.allowNet.isEmpty ? "The guest has no network." : "The guest is offline unless you set net (\(allowed.joined(separator: ", ")))."
         let vm: [String: Any] = [

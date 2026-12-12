@@ -52,7 +52,7 @@ task needs:
 
 | Flag | Default without it |
 |---|---|
-| `--allow-net nat` (comma-separated: `nat` = `nat:default`, `nat:NAME`, `internal`, `egress`; `--allow-network` = `nat`). A call asking for plain `nat` gets the first NAT network listed, so `--allow-net nat:agents` keeps model VMs off the network your CLI VMs share | every guest is offline; a `net` other than `none` is refused. `host-only` and `bridged` are refused whatever the flags |
+| `--allow-net nat` (comma-separated: `nat` = `nat:default`, `nat:NAME`, `internal`, `internal:NAME`, `egress`, `egress:PROFILE`; `--allow-network` = `nat`). `--allow-net egress:pypi` lets tools reach only the names in `~/.hako/egress/pypi.json`. A call asking for plain `nat` gets the first NAT network listed, so `--allow-net nat:agents` keeps model VMs off the network your CLI VMs share | every guest is offline; a `net` other than `none` is refused. `host-only` and `bridged` are refused whatever the flags |
 | `--allow-pull` | only images already in the local store (`hako pull` them yourself) |
 | `--allow-mount-under DIR` (or `--allow-mounts` for any path) | `mounts` beyond the server's own `--mount` list are refused; the home directory and `/` always are |
 | `--allow-commit-overwrite` | a `commit` name that already exists is refused |

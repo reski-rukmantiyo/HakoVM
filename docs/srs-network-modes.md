@@ -1,6 +1,6 @@
 # SRS: network modes (`--net`)
 
-Status: phase 1 (3.1) and MCP/hook (3.2) implemented; phases 2 to 4 open. Scope: guest networking for `hako run`, `hako up` and
+Status: phases 1 to 3 (3.1 to 3.4) and MCP/hook (3.2) implemented; phase 4 (`bridged`) open. Scope: guest networking for `hako run`, `hako up` and
 `hako mcp`, in four phases. Design background: the "HakoVM network modes
 design" note (decisions of 12 December 2026).
 
@@ -100,6 +100,19 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
 - **FR-23.** Every refused connection or DNS query is logged with sandbox,
   time, name or address, and port.
 
+As built (phases 2 and 3):
+
+- The `internal` switch runs in the network's `_net-hold` holder. The VM's end
+  of the frame socket pair travels with the `join` reply over `SCM_RIGHTS`.
+- The `egress` gateway runs in each VM's own process, not in a shared switch:
+  egress VMs do not reach each other, so nothing needs to be shared. The guest
+  is `192.0.2.2/24`, the gateway and DNS server `192.0.2.1` (TEST-NET-1; not
+  `198.18.0.0/15`, which "fake IP" proxy tools hand out from the Mac's resolver).
+- Refusals go to `~/.hako/egress.log`, one JSON line each, at most 1,000 lines
+  per sandbox.
+- `--allow-net` also takes `internal:NAME` and `egress:PROFILE`, to confine MCP
+  clients the way `nat:NAME` does. Plain `internal` or `egress` allows any name.
+
 ### 3.5 Functional: phase 4 (`bridged`)
 
 - **FR-24.** Bridged networking needs an optional root helper, installed by
@@ -127,7 +140,9 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
 - **DR-3.** Network names follow the commit-name rule: one path segment of
   `[A-Za-z0-9._-]`.
 - **DR-4.** Egress profiles are files under `~/.hako/egress/PROFILE.json`
-  (allowed hostnames, optional wildcard suffixes).
+  (allowed hostnames, optional wildcard suffixes):
+  `{"hosts": ["pypi.org", "*.pythonhosted.org"]}`. `*.x.org` matches names
+  below `x.org`, not `x.org` itself.
 
 ### 3.7 Non-functional
 
@@ -164,6 +179,9 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
    members lose their network, and vmnet will not reuse the subnet while they
    run.
 2. Switch throughput against vmnet NAT, recorded in `docs/performance.md`.
+   **Answered:** 430–740 MB/s for the internal switch against 1.1–1.3 GB/s for
+   vmnet NAT, VM to VM. Egress matched NAT on an internet download; both were
+   limited by the link.
 
 ## 6. Acceptance
 

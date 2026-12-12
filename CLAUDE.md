@@ -15,12 +15,19 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
+  Net.swift               # NetMode (--net), NetAllowList (MCP), IPv4Subnet, AddressPool
+  Packet.swift            # Ethernet/ARP/IPv4/UDP/TCP parse + build, checksums
+  Switch.swift            # SwitchTable: the internal switch's frame filter
+  Egress.swift            # EgressProfile, address policy, DNS, TLS SNI, TCPFlow
 Sources/hako/
   Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions; HostTerminal
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
   Watcher.swift           # _watch-shares: finishes the share clean-up after a hako process dies
+  Net.swift               # named networks: _net-hold holder, NetLease, `hako network`
+  NetPlane.swift          # FileHandleNIC, SCM_RIGHTS passing, SwitchPlane (internal switch)
+  Egress.swift            # EgressGateway: per-VM DNS + TCP gateway for egress:PROFILE
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
   IO.swift                # writers, stdin streams, Once
@@ -66,6 +73,14 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   A dead holder takes its network down. `host-only` is a per-process
   `VmnetNetwork(mode: .VMNET_HOST_MODE)`. MCP never grants `host-only` or
   `bridged`. NAT and host-only guests reach host services bound to all interfaces.
+- `internal:NAME` and `egress:PROFILE` use a `FileHandleNIC` (a datagram socket
+  pair per VM), put in the container config directly, not through
+  `ContainerManager`'s network. The internal switch (`SwitchPlane`, decisions
+  in `SwitchTable`) runs in the `_net-hold --mode internal` holder, which passes
+  the VM its end over `SCM_RIGHTS`. The egress gateway (`EgressGateway`) runs in
+  the VM's own process; its parsers and rules (`Packet.swift`, `Egress.swift`:
+  DNS, SNI, `TCPFlow`, `EgressAddressPolicy`) live in HakoCore with tests.
+  Every guest frame is hostile input.
 - VM size goes through `VMResources` in `mgr.create(..., vm:)`. Base images
   are flattened once by `SnapshotManager` (cross-process locked) under
   `~/.hako/snapshots/<MiB>/` and cloned per run; `--commit` clones the run's

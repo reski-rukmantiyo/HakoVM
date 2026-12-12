@@ -107,7 +107,7 @@ boundary is exactly:
 `--net` names a `NetMode` (HakoCore). `none` attaches no NIC. `host-only`
 creates a vmnet host-mode network inside the VM's own process. `nat:NAME`
 joins a vmnet shared-mode network held by one background `hako _net-hold NAME`
-process per network:
+process per network (`internal:NAME` uses the same holder, described below):
 
 1. The first run that needs `nat:default` starts its holder (under
    `~/.hako/run/net/.create.lock`, so two runs start it once). Other names come
@@ -126,9 +126,35 @@ goes with it, and the VMs on it lose their network. `hako network ls` and
 `hako gc` remove its files; the next run that needs the network starts a new
 holder on another subnet, because vmnet keeps the old one while VMs use it.
 
-Egress policy (hostname allowlists through a host-side stack) is planned so
-the policy lives outside the guest's reach. See [design.md](design.md) and
-[srs-network-modes.md](srs-network-modes.md).
+`internal:NAME` and `egress:PROFILE` give the VM a virtio-net NIC backed by
+`VZFileHandleNetworkDeviceAttachment`: one end of a datagram socket pair, one
+Ethernet frame per datagram. hako puts that NIC in the container configuration
+itself (`FileHandleNIC`), because `ContainerManager` insists on a gateway and an
+internal network has none.
+
+- **internal.** `hako network create NAME --mode internal` starts a
+  `_net-hold NAME --mode internal` holder that runs a switch (`SwitchPlane`)
+  in place of a vmnet network. On `join` it allocates an address and a MAC,
+  creates the socket pair, keeps one end as the VM's port, and sends the other
+  with the reply over `SCM_RIGHTS`. `SwitchTable` (HakoCore) decides each
+  frame. It forwards only IPv4 whose source MAC and address are the port's own
+  and whose destination is another port's. It answers ARP itself and drops
+  everything else: broadcast, IPv6, other ethertypes, unknown destinations.
+  The switch has no port to the Mac or the internet.
+- **egress.** The gateway (`EgressGateway`) runs in the VM's own process, one
+  per VM, on `192.0.2.0/24` (guest `.2`, gateway and DNS `.1`). One thread
+  polls the guest's socket and every host socket. It answers ARP for the
+  gateway and serves DNS: names the profile allows are resolved with the Mac's
+  resolver, and their addresses are filtered by `EgressAddressPolicy` and
+  remembered. Every other name gets NXDOMAIN. A guest TCP connection is ended
+  in the gateway (`TCPFlow`, a small TCP state machine in HakoCore). A host
+  socket is opened only to an address DNS returned for an allowed name. If the
+  guest's first bytes are a TLS ClientHello, its server name must be one of
+  those names (`TLSClientHello`), checked before any byte is passed on. Other
+  UDP, ICMP and IPv6 are dropped. Refusals go to `~/.hako/egress.log`, at most
+  1,000 lines per sandbox.
+
+See [design.md](design.md) and [srs-network-modes.md](srs-network-modes.md).
 
 ## Signing
 

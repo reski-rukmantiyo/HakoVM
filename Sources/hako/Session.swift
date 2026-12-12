@@ -113,8 +113,8 @@ actor Session {
     private let vm: (any VirtualMachineInstance)?
     /// Whether this session registered writable shares with `ShareRegistry`.
     private let joinedShares: Bool
-    /// The VM's address on a NAT network, given back once the VM has stopped.
-    private let lease: NetLease?
+    /// The VM's place on a named network, or its egress gateway: released once the VM has stopped.
+    private let lease: NetAttachment?
     private var seq = 0
     private var stopped = false
     /// Set when the VM had to be stopped at the hypervisor because the guest stopped answering.
@@ -123,7 +123,7 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, lease: NetLease?, notes: [String]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, lease: NetAttachment?, notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
         self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.joinedShares = joinedShares
         self.lease = lease
@@ -131,23 +131,34 @@ actor Session {
     }
 
     /// Boots a VM for `spec` and returns once its guest agent accepts commands.
-    static func start(_ spec: SandboxSpec, idPrefix: String = "hako") async throws -> Session {
+    /// `name` is how logs refer to the sandbox; the id is used when it is nil.
+    static func start(_ spec: SandboxSpec, idPrefix: String = "hako", name: String? = nil) async throws -> Session {
         try spec.validate()
         let log = Env.makeLogger(verbose: spec.verbose)
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
         trace("network \(spec.net)")
-        var lease: NetLease? = nil
-        let network: Network?
+        var lease: NetAttachment? = nil
+        // nat and host-only go through ContainerManager; internal and egress put a
+        // file-handle NIC in the configuration themselves (an internal network has no gateway).
+        var network: Network? = nil
+        var nic: FileHandleNIC? = nil
+        var dns: String? = nil
         switch spec.net {
-        case .none: network = nil
+        case .none: break
         case .hostOnly: network = try VmnetNetwork(mode: .VMNET_HOST_MODE)
-        case .nat(let name):
-            let l = try await blocking { try NetLease.join(name, sandbox: id) }
+        case .nat, .internal:
+            let mode = spec.net
+            let l = try await blocking { try NetLease.join(mode, sandbox: id) }
             lease = l
             network = l.network
-        case .internal, .egress, .bridged:
+            nic = l.nic
+        case .egress(let profile):
+            let g = try EgressGateway(profile: profile, sandbox: name ?? id)
+            lease = g
+            nic = g.nic
+            dns = g.dns
+        case .bridged:
             try spec.net.requireBuilt()
-            network = nil
         }
         // Until the VM is up, any failure gives the address back.
         var keepLease = false
@@ -207,8 +218,12 @@ actor Session {
             // The VM gets the requested memory plus room for the guest kernel and agent.
             let overhead: UInt64 = spec.lean ? 32 : 128
             let vmRes = VMResources(cpus: spec.cpus, memoryInBytes: (spec.memoryMiB + overhead) * 1_048_576)
-            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.net != .none, vm: vmRes) { cfg in
+            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: network != nil, vm: vmRes) { cfg in
                 cfg.cpus = spec.cpus
+                if let nic {
+                    cfg.interfaces = [nic]
+                    if let dns { cfg.dns = .init(nameservers: [dns]) }
+                }
                 cfg.memoryInBytes = spec.memoryMiB * 1_048_576
                 cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
                 if spec.lean {

@@ -247,7 +247,7 @@ struct Hold: AsyncParsableCommand {
         do {
             let spec = try JSONDecoder().decode(SandboxSpec.self, from: Data(self.spec.utf8))
             let path = try Holders.socketPath(name)
-            session = try await Session.start(spec, idPrefix: "sb")
+            session = try await Session.start(spec, idPrefix: "sb", name: name)
             started = session
             listener = try Holders.listen(path)
             let meta = Holders.Meta(name: name, pid: getpid(), id: session.id, image: session.imageRef, started: Date(),
