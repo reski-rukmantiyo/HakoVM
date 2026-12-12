@@ -345,7 +345,7 @@ actor McpServer {
         sessions[s.id] = s
         var info: [String: Any] = ["sandbox_id": s.id, "bootMs": s.bootMs, "image": s.imageRef, "cwd": defaultCwd(spec),
                                    "net": spec.net.description, "mounts": spec.mounts.map(\.cliText)]
-        let notes = await s.notes
+        let notes = s.notes
         if !notes.isEmpty { info["notes"] = notes }
         return McpTools.text("sandbox \(s.id) is running (\(s.imageRef), booted in \(s.bootMs) ms). It stops after \(policy.idleTimeout) s without use."
                              + notes.map { "\n" + $0 }.joined(), structured: info)

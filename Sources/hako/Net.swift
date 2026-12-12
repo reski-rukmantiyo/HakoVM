@@ -285,7 +285,7 @@ struct NetHold: AsyncParsableCommand {
         return Data(bytes: p, count: len)
     }
 
-    nonisolated(unsafe) static let keep = NSLockBox<[vmnet_network_ref]>([])
+    static let keep = NSLockBox<[vmnet_network_ref]>([])
 }
 
 actor NetHolder {
