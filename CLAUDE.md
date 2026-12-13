@@ -19,6 +19,7 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Packet.swift            # Ethernet/ARP/IPv4/UDP/TCP parse + build, checksums
   Switch.swift            # SwitchTable: the internal switch's frame filter
   Egress.swift            # EgressProfile, address policy, DNS, TLS SNI, TCPFlow
+  Bridge.swift            # IPv4Host (--ip), BridgeFilter, DHCP client messages
 Sources/hako/
   Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions; HostTerminal
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
@@ -28,6 +29,7 @@ Sources/hako/
   Net.swift               # named networks: _net-hold holder, NetLease, `hako network`
   NetPlane.swift          # FileHandleNIC, SCM_RIGHTS passing, SwitchPlane (internal switch)
   Egress.swift            # EgressGateway: per-VM DNS + TCP gateway for egress:PROFILE
+  Bridge.swift            # BridgedPort: vmnet bridged relay, host-side DHCP, outbound filter
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
   IO.swift                # writers, stdin streams, Once
@@ -81,6 +83,10 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   the VM's own process; its parsers and rules (`Packet.swift`, `Egress.swift`:
   DNS, SNI, `TCPFlow`, `EgressAddressPolicy`) live in HakoCore with tests.
   Every guest frame is hostile input.
+- `bridged:IFACE` needs no root: vmnet grants `VMNET_BRIDGED_MODE` to the
+  entitled VM process. `BridgedPort` (Bridge.swift) relays vmnet <-> the
+  guest's `FileHandleNIC`, does DHCP on the host before boot (`DHCP` in HakoCore),
+  and lets out only the vmnet MAC and leased address (`BridgeFilter`).
 - VM size goes through `VMResources` in `mgr.create(..., vm:)`. Base images
   are flattened once by `SnapshotManager` (cross-process locked) under
   `~/.hako/snapshots/<MiB>/` and cloned per run; `--commit` clones the run's

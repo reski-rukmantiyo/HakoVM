@@ -38,6 +38,9 @@ struct SandboxSpec: Sendable, Codable {
     var privileged = false
     /// Boot /sbin/init (systemd) as the guest's main process. Implies `privileged`.
     var systemd = false
+    /// With `net: bridged`: a static address and gateway instead of DHCP.
+    var ip: String? = nil
+    var gateway: String? = nil
 
     var allCapabilities: Bool { privileged || systemd }
 
@@ -55,7 +58,13 @@ struct SandboxSpec: Sendable, Codable {
         }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
-        try net.requireBuilt()
+        if ip != nil || gateway != nil {
+            guard case .bridged = net else { throw HakoError("--ip and --gateway are for --net bridged:IFACE") }
+            guard let ip, let gateway else { throw HakoError("--ip and --gateway go together") }
+            let host = try IPv4Host.parse(ip)
+            guard let gw = IPv4Subnet.address(gateway) else { throw HakoError("invalid --gateway '\(gateway)'") }
+            try host.checkGateway(gw)
+        }
         if systemd && lean { throw HakoError("--systemd cannot be combined with --lean: systemd needs /sys and cgroups, which a lean guest does not mount") }
     }
 }
@@ -138,11 +147,12 @@ actor Session {
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
         trace("network \(spec.net)")
         var lease: NetAttachment? = nil
-        // nat and host-only go through ContainerManager; internal and egress put a
-        // file-handle NIC in the configuration themselves (an internal network has no gateway).
+        // nat and host-only go through ContainerManager; internal, egress and bridged put
+        // a file-handle NIC in the configuration themselves (an internal network has no gateway).
         var network: Network? = nil
         var nic: FileHandleNIC? = nil
-        var dns: String? = nil
+        var dns: [String] = []
+        var bootNotes: [String] = []
         switch spec.net {
         case .none: break
         case .hostOnly: network = try VmnetNetwork(mode: .VMNET_HOST_MODE)
@@ -156,9 +166,15 @@ actor Session {
             let g = try EgressGateway(profile: profile, sandbox: name ?? id)
             lease = g
             nic = g.nic
-            dns = g.dns
-        case .bridged:
-            try spec.net.requireBuilt()
+            dns = [g.dns]
+        case .bridged(let iface):
+            let host = try spec.ip.map(IPv4Host.parse)
+            let gw = spec.gateway.flatMap(IPv4Subnet.address)
+            let p = try await blocking { try BridgedPort(interface: iface, host: host, gateway: gw, sandbox: name ?? id) }
+            lease = p
+            nic = p.nic
+            dns = p.dns
+            bootNotes.append("bridged: \(p.summary)")
         }
         // Until the VM is up, any failure gives the address back.
         var keepLease = false
@@ -200,7 +216,7 @@ actor Session {
         // Register the writable shares before the guest can touch them: the first
         // session on a share records its protected paths, and the clean-up runs when
         // the last one leaves (see ShareRegistry).
-        var notes: [String] = []
+        var notes = bootNotes
         let shares = spec.mounts.filter { !$0.readOnly }.map { ShareRegistry.Share(root: $0.host, protect: spec.protect, extra: spec.extraProtected) }
         let joined = !shares.isEmpty || !(spec.verifyMounts ?? []).isEmpty
         if joined {
@@ -222,7 +238,7 @@ actor Session {
                 cfg.cpus = spec.cpus
                 if let nic {
                     cfg.interfaces = [nic]
-                    if let dns { cfg.dns = .init(nameservers: [dns]) }
+                    if !dns.isEmpty { cfg.dns = .init(nameservers: dns) }
                 }
                 cfg.memoryInBytes = spec.memoryMiB * 1_048_576
                 cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]

@@ -85,8 +85,10 @@ gantt
 
 ## Network modes
 
-Boot is the same in every mode: p50 255–300 ms for `none`, `nat`,
-`internal` and `egress` (`hako bench`, 3 runs each). `nat` stops in about
+Boot is the same in every mode: p50 255–320 ms for `none`, `nat`,
+`internal`, `egress` and `bridged` (`hako bench`, 3 runs each). `bridged`
+with DHCP spends about 0.8 s on the DHCP exchange before boot (total
+1.12–1.14 s on a home router); `--ip` skips it. `nat` stops in about
 35 ms against 8 ms for the others: the VM process gives its address back to
 the network's holder.
 

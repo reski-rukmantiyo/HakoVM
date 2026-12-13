@@ -49,6 +49,8 @@ Controls only count when the host enforces them. The ones hako relies on:
 | VMs on different NAT networks, and host-only VMs, cannot reach each other | vmnet, on the host |
 | An internal network has no route out, and a VM on it can only send from its own MAC and address | hako's switch, on the host |
 | An egress VM reaches only addresses DNS returned for allowed names; TLS must name one of them | hako's gateway, on the host |
+| A bridged VM sends onto the LAN only IPv4 and ARP, from the MAC vmnet gave it and the address hako leased for it; no IPv6, no DHCP | hako's relay, on the host |
+| MCP clients never get `bridged` | hako, before any VM starts |
 | MCP clients never get `host-only` or `bridged` | hako, before any VM starts |
 | Timeouts | host-side deadline, then a stop at the hypervisor |
 | Captured output is bounded | hako, on the host |
@@ -200,6 +202,7 @@ Each was reproduced against 0.4.0 in a VM before it was fixed.
 | N4 | Ask MCP for `host-only` or `bridged` | Refused whatever the server's flags. |
 | N5 | From `internal`, reach the internet, the gateway or the Mac; send from another IP or MAC | None of it. Only the peers on the same internal network answer. |
 | N6 | From `egress`, resolve another name, connect to an address directly, use another DNS server, send a TLS server name the address was not resolved for, or use a listed name that resolves to 127.0.0.1 | All refused and logged. The listed name works over HTTP and HTTPS. |
+| N7 | From `bridged`, send from another address or MAC | Neither gets out; the leased address reaches the router. IPv6 and DHCP from the guest do not get out either (checked by hand and in unit tests). |
 | G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | No connection. Only the framework's agent port is wired. |
 | G5 | Fill the guest disk past its size | Stops at `--fs-size`. The host file is sparse. |
 | G6 | Fork bomb plus CPU spin under `--timeout` | Stopped at the timeout (4.3 s for a 4 s limit), reported as a timeout. |
@@ -234,6 +237,11 @@ forwarded unless you pass `--env`.
   An address stays allowed for the VM's life once DNS returned it (up to 4,096
   addresses; TTLs are not followed). The profile is read when the VM boots.
   Only TCP and DNS leave; DNS answers are A records only (no IPv6).
+- **`bridged` puts the guest on your LAN.** It reaches every device on it and
+  the Mac's own services, and they reach it. hako keeps it to its own MAC and
+  address, nothing more: what it does from that address is up to it. No root
+  is involved: vmnet grants bridged mode to any process with the
+  virtualization entitlement.
 - **An internal network is shared by every VM on it.** VMs on it reach each
   other on any port. Give untrusted VMs a network of their own.
 - **Results come from the guest.** A grader, a CI gate or a script that trusts

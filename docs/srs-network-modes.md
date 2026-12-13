@@ -1,6 +1,6 @@
 # SRS: network modes (`--net`)
 
-Status: phases 1 to 3 (3.1 to 3.4) and MCP/hook (3.2) implemented; phase 4 (`bridged`) open. Scope: guest networking for `hako run`, `hako up` and
+Status: all four phases implemented. Phase 4 differs from 3.5: no root helper (see "As built" there). Scope: guest networking for `hako run`, `hako up` and
 `hako mcp`, in four phases. Design background: the "HakoVM network modes
 design" note (decisions of 12 December 2026).
 
@@ -128,6 +128,37 @@ As built (phases 2 and 3):
 - **FR-28.** `bridged` is documented as an expert option, with the security
   warning in NFR-6.
 
+As built (phase 4), replacing FR-24 to FR-27:
+
+- **No root helper.** On macOS 27, `vmnet_start_interface` accepts
+  `VMNET_BRIDGED_MODE` from an unprivileged process signed with
+  `com.apple.security.virtualization` (tested: the vmnet-assigned MAC got an
+  ARP reply from the LAN router). A root daemon would add attack surface for
+  nothing, so the VM's own process opens the bridge and relays frames between
+  vmnet and the guest's file-handle NIC. `hako setup --bridged-helper` does not
+  exist. If vmnet refuses bridged mode, the run fails with exit 125 and the
+  vmnet status.
+- **DHCP on the host.** hako runs the DHCP exchange itself with the guest's MAC
+  before boot, gives the guest the leased address as a static one, renews at
+  half the lease time while the VM runs, and releases it at stop. This works
+  for any image (no DHCP client in the guest) and lets hako enforce the source
+  address. `--ip CIDR --gateway ADDR` skips DHCP; the gateway is also the DNS
+  server.
+- **Filter.** Only IPv4 and ARP leave, only from the vmnet-assigned MAC and the
+  leased or static address (`BridgeFilter`). IPv6 is dropped: with only a MAC
+  check, a guest could send router advertisements and take over the LAN's IPv6
+  traffic. DHCP from the guest (UDP 67/68 either way) is dropped: hako does it,
+  and a guest could otherwise act as a DHCP server or release hako's lease.
+- **Lease.** The ACK must come from the server that made the offer and carry a
+  usable host address; a router outside the subnet and non-unicast DNS servers
+  are dropped. Renewal requests are broadcast with `ciaddr` set, and the release
+  is broadcast (RFC 2131 says unicast; most servers accept both). If the server
+  refuses a renewal, or the lease runs out unrenewed, the guest's IPv4 stops
+  leaving: the address may be someone else's by then.
+- `bridged:IFACE` takes the interfaces `vmnet_copy_shared_interface_list`
+  returns (on a Mac mini: `en0`, `en1`). Each start gets a new MAC from vmnet,
+  so the address may differ between runs.
+
 ### 3.6 Data
 
 - **DR-1.** `Holders.Meta` gains `net: String?`. The old `network: Bool` is
@@ -148,7 +179,7 @@ As built (phases 2 and 3):
 
 - **NFR-1.** No mode needs a guest kernel change. vminitd is not changed.
 - **NFR-2.** Phases 1 to 3 need no root and no entitlement beyond
-  `com.apple.security.virtualization`.
+  `com.apple.security.virtualization`. As built, phase 4 needs none either.
 - **NFR-3.** Parsing (`NetMode`), the switch frame filter and egress allowlist
   matching live in HakoCore as pure functions with unit tests.
 - **NFR-4.** Every control is host-side. Nothing relies on firewall rules or

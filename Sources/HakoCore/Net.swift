@@ -31,9 +31,6 @@ public enum NetMode: Equatable, Hashable, Sendable {
         }
     }
 
-    /// Modes hako can boot today. The others parse, so that the error names them.
-    public var isBuilt: Bool { kind != .bridged }
-
     /// `none`, `nat`, `nat:NAME`, `host-only`, `internal:NAME`, `egress:PROFILE`, `bridged:IFACE`.
     public static func parse(_ text: String) throws -> NetMode {
         let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
@@ -53,11 +50,6 @@ public enum NetMode: Equatable, Hashable, Sendable {
         default:
             throw HakoError("unknown network mode '\(text)': use none, nat, nat:NAME, host-only, internal:NAME, egress:PROFILE or bridged:IFACE")
         }
-    }
-
-    /// Throws unless hako can boot this mode yet.
-    public func requireBuilt() throws {
-        guard isBuilt else { throw HakoError("network mode \(description) is not available in this version of hako") }
     }
 }
 
@@ -151,7 +143,6 @@ public struct NetAllowList: Equatable, Sendable {
                 throw HakoError("network mode \(mode) refused: the server was started without --allow-net \(mode.kind.rawValue) or \(mode)")
             }
         }
-        try mode.requireBuilt()
         return mode
     }
 }

@@ -55,7 +55,9 @@ The Claude Code hook reads its own `HAKO_*` variables. They are listed in
 | `--memory MIB` | `1024` | Memory in MiB |
 | `--fs-size MIB` | `2048` | Rootfs size. The guest cannot use more host disk than this. With `--from`, grows the commit's disk; shrinking is refused |
 | `--mount HOST:GUEST[:ro]` | | Share a host directory. `:ro` is enforced by the host. Repeatable |
-| `--net MODE` | `nat:default` | Guest network: `none`, `nat`, `nat:NAME`, `host-only`, `internal:NAME`, `egress:PROFILE`. See [Networking](../README.md#networking) |
+| `--net MODE` | `nat:default` | Guest network: `none`, `nat`, `nat:NAME`, `host-only`, `internal:NAME`, `egress:PROFILE`, `bridged:IFACE`. See [networking.md](networking.md) |
+| `--ip CIDR` | | With `bridged`: a static address such as `192.168.1.50/24` instead of DHCP. Needs `--gateway` |
+| `--gateway ADDR` | | With `--ip`: the LAN's router, also used as the DNS server |
 | `--network` | | Same as `--net nat:default`. Kept for older scripts; cannot be combined with `--net` |
 | `--lean` | | Minimal guest mounts and less VM memory overhead. Cannot be combined with `--systemd` |
 | `--privileged` | | All Linux capabilities and no masked or read-only `/proc` paths, e.g. to run dockerd. The VM is still the boundary |

@@ -127,7 +127,9 @@ hako run --net none --mount ~/Downloads/suspicious:/samples:ro -- sh -c 'cd /sam
 
 ## Networking
 
-`--net` picks what the guest's one network card is connected to:
+`--net` picks what the guest's one network card is connected to. The full
+guide, with how each mode decides what gets through, is
+[docs/networking.md](docs/networking.md).
 
 | Mode | The guest reaches |
 |---|---|
@@ -136,6 +138,7 @@ hako run --net none --mount ~/Downloads/suspicious:/samples:ro -- sh -c 'cd /sam
 | `host-only` | the Mac only, on a network of its own: not the internet, not other VMs |
 | `internal:NAME` | other VMs on the same internal network, nothing else: no gateway, no Mac, no internet |
 | `egress:PROFILE` | only the host names listed in `~/.hako/egress/PROFILE.json`, over TCP; DNS comes from hako |
+| `bridged:IFACE` | the Mac's LAN as a host of its own on `en0`/`en1`, with an address from the LAN's DHCP server (or `--ip CIDR --gateway ADDR`). Expert option: see below |
 | `none` | nothing; the guest has no network card |
 
 `nat` and `host-only` reach any Mac service listening on all interfaces
@@ -158,7 +161,12 @@ to addresses those answers returned. For TLS, the server name has to match.
 Loopback, the Mac's own addresses and vmnet subnets are refused even when a
 listed name resolves to them. Plain HTTP to a listed name's address can ask for
 any site sharing that address; `"tlsOnly": true` in the profile refuses it. Refusals are logged to `~/.hako/egress.log`.
-`bridged` is planned ([SRS](docs/srs-network-modes.md)) and refused for now.
+**`bridged` puts a hostile guest on your LAN.** It can reach every device there
+(printers, NAS, routers' admin pages, other computers) and the Mac's own
+services, and devices on the LAN can reach it. hako only lets IPv4 and ARP
+out, from the MAC and address it gave the guest, so the guest cannot pose as
+another device or answer DHCP. There is no IPv6. Use it for work that needs a LAN presence, never for untrusted code.
+MCP clients never get it.
 
 ## Dependencies without a network
 
@@ -254,6 +262,7 @@ Read the [changelog](CHANGELOG.md) for the defaults that changed.
 | Topic | Link |
 |---|---|
 | CLI reference: every command and option | [docs/cli.md](docs/cli.md) |
+| Networking: every `--net` mode, egress profiles, bridged, MCP | [docs/networking.md](docs/networking.md) |
 | Command examples | [docs/examples.md](docs/examples.md) |
 | Using it from agents (MCP, Claude Code hook, Python, CLI JSON) | [docs/agents.md](docs/agents.md) |
 | RL environments and evals | [docs/rl-environments.md](docs/rl-environments.md) |

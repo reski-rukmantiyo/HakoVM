@@ -95,6 +95,18 @@ check "N6 egress reaches allowed names only: no other name, address, DNS server,
   '[ "$(echo $out)" = ALLOWED ] && grep -q "localtest.me -> 127.0.0.1" "$DATA/egress.log"' "got: $(echo $out)"
 rm -f "$DATA/egress/rt-egress.json"
 
+iface=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}'); router=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
+out=$($B run --lean --privileged --net "bridged:$iface" --timeout 60 -- /bin/sh -c "ping -c1 -W2 $router >/dev/null 2>&1 && echo ROUTER
+  me=\$(ip -4 -o addr show eth0 | awk '{print \$4}' | cut -d/ -f1); spoof=\${me%.*}.\$(( (\${me##*.} % 200) + 23 ))
+  ip addr add \$spoof/32 dev eth0; ping -c2 -W2 -I \$spoof $router >/dev/null 2>&1 && echo SPOOFED_IP; ip addr del \$spoof/32 dev eth0
+  ip link set eth0 address 02:00:00:00:00:99; ip neigh flush dev eth0 >/dev/null 2>&1; ping -c2 -W2 $router >/dev/null 2>&1 && echo SPOOFED_MAC" 2>&1)
+if echo "$out" | grep -qE "no DHCP server|cannot bridge"; then
+  echo "SKIP  N7 (no DHCP on $iface to bridge to)"
+else
+  check "N7 a bridged guest reaches the LAN only from the MAC and address hako gave it" \
+    '[ "$(echo "$out" | grep -v "^hako: bridged" | tr "\n" " ")" = "ROUTER " ]' "got: $(echo $out)"
+fi
+
 # --- shared directories -------------------------------------------------------
 $B run --lean --mount "$RT/share:/work" -- /bin/sh -c "ln -s /etc/passwd /work/a; ln -s ../outside.txt /work/b; ln -s ../not-yet.txt /work/c; ln -s $RT/not-yet-abs.txt /work/d; echo x > /work/f; ln -s f /work/ok" 2>/dev/null
 left=$(find "$RT/share" -type l | sed "s|$RT/share/||" | sort | tr '\n' ' ')

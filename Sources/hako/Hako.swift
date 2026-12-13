@@ -41,7 +41,9 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Share a host directory: host:guest, or host:guest:ro for read-only. Repeatable.") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
-    @Option(name: .long, help: "Guest network: none, nat[:NAME], host-only, internal:NAME, egress:PROFILE. Default nat:default, which reaches the internet and Mac services listening on all interfaces.") var net: String?
+    @Option(name: .long, help: "Guest network: none, nat[:NAME], host-only, internal:NAME, egress:PROFILE, bridged:IFACE. Default nat:default, which reaches the internet and Mac services listening on all interfaces.") var net: String?
+    @Option(name: .long, help: "With --net bridged: a static address, e.g. 192.168.1.50/24, instead of DHCP. Needs --gateway.") var ip: String?
+    @Option(name: .long, help: "With --ip: the LAN's router, also used as the DNS server") var gateway: String?
     @Flag(name: .long, help: "Same as --net nat:default (kept for older scripts)") var network = false
     @Option(name: .long, help: "Boot from a committed rootfs instead of --image") var from: String?
     @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?
@@ -58,7 +60,7 @@ struct CommonOptions: ParsableArguments {
         s.mounts = try mount.map { try MountSpec.parse($0) }
         if network && net != nil { throw HakoError("--network and --net cannot be combined; --network means --net nat:default") }
         s.net = try NetMode.parse(net ?? "nat")
-        try s.net.requireBuilt()
+        s.ip = ip; s.gateway = gateway
         s.lean = lean
         s.kernelArgs = kernelArg; s.kernel = kernel; s.verbose = verbose
         s.protect = !noProtect; s.extraProtected = protect

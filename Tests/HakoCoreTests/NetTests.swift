@@ -27,12 +27,6 @@ import Testing
         }
     }
 
-    @Test func everyModeButBridgedIsBuilt() throws {
-        for text in ["none", "nat", "nat:x", "host-only", "internal:x", "egress:p"] { try NetMode.parse(text).requireBuilt() }
-        let bridged = try NetMode.parse("bridged:en0")
-        #expect(throws: HakoError.self) { try bridged.requireBuilt() }
-    }
-
     @Test func codesAsItsText() throws {
         let data = try JSONEncoder().encode(["n": NetMode.nat("lab")])
         #expect(String(decoding: data, as: UTF8.self) == #"{"n":"nat:lab"}"#)

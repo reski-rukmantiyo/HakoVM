@@ -154,6 +154,17 @@ internal network has none.
   UDP, ICMP and IPv6 are dropped. Refusals go to `~/.hako/egress.log`, at most
   1,000 lines per sandbox.
 
+- **bridged.** `BridgedPort` opens `vmnet_start_interface` in
+  `VMNET_BRIDGED_MODE` on the named interface, in the VM's own process; vmnet
+  allows it with the virtualization entitlement, so there is no root helper.
+  Before boot it runs DHCP with the vmnet-assigned MAC (`DHCP` in HakoCore) and
+  gives the guest the lease as a static address; a timer renews it at half the
+  lease time, and stop releases it. Frames from vmnet go to the guest, except
+  replies to hako's own DHCP exchange. Frames from the guest go to vmnet only
+  if `BridgeFilter` passes them: IPv4 and ARP only, from the vmnet MAC and the
+  leased address, with DHCP ports dropped. A refused renewal or an expired
+  lease cuts the guest's IPv4 off.
+
 See [design.md](design.md) and [srs-network-modes.md](srs-network-modes.md).
 
 ## Signing

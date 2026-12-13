@@ -365,3 +365,94 @@ private func udpFrame(from mac: MACAddress48, to dmac: MACAddress48, _ sip: Stri
         #expect(data.first?.seq == 0)
     }
 }
+
+@Suite struct BridgeTests {
+    let mac = MACAddress48.local(0x42)
+
+    @Test func staticAddressParsing() throws {
+        let h = try IPv4Host.parse("192.168.1.50/24")
+        #expect(h.address == ip("192.168.1.50") && h.prefix == 24 && h.subnet.description == "192.168.1.0/24")
+        try h.checkGateway(ip("192.168.1.1"))
+        for bad in ["192.168.1.0/24", "192.168.1.255/24", "192.168.1.50", "192.168.1.50/31", "192.168.1.50/7", "x/24"] {
+            #expect(throws: HakoError.self, "\(bad)") { try IPv4Host.parse(bad) }
+        }
+        for gw in ["192.168.2.1", "192.168.1.50", "192.168.1.0", "192.168.1.255"] {
+            #expect(throws: HakoError.self, "\(gw)") { try h.checkGateway(ip(gw)) }
+        }
+    }
+
+    @Test func onlyTheGuestsOwnMACAndAddressGoOut() {
+        let mine = ip("192.168.1.50"), other = MACAddress48.local(0x43)
+        func arp(_ m: MACAddress48, _ sip: String) -> [UInt8] {
+            let a = ARPPacket(op: ARPPacket.request, senderMAC: m, senderIP: ip(sip), targetMAC: MACAddress48([0, 0, 0, 0, 0, 0])!, targetIP: ip("192.168.1.1"))
+            return EthernetFrame.build(dst: .broadcast, src: mac, type: EtherType.arp, payload: a.bytes)
+        }
+        #expect(BridgeFilter.allowsOutbound(udpFrame(from: mac, to: .broadcast, "192.168.1.50", "192.168.1.1"), mac: mac, ip: mine))
+        #expect(BridgeFilter.allowsOutbound(arp(mac, "192.168.1.50"), mac: mac, ip: mine))
+        // IPv6 (a router advertisement would come this way), and DHCP in either role.
+        #expect(!BridgeFilter.allowsOutbound(EthernetFrame.build(dst: .broadcast, src: mac, type: 0x86dd, payload: [0x60]), mac: mac, ip: mine))
+        for (sp, dp): (UInt16, UInt16) in [(67, 68), (68, 67), (5000, 67), (5000, 68)] {
+            let u = UDPDatagram.build(src: mine, dst: 0xffff_ffff, srcPort: sp, dstPort: dp, payload: [1])
+            let f = EthernetFrame.build(dst: .broadcast, src: mac, type: EtherType.ipv4, payload: IPv4Packet.build(src: mine, dst: 0xffff_ffff, proto: IPProto.udp, payload: u))
+            #expect(!BridgeFilter.allowsOutbound(f, mac: mac, ip: mine), "\(sp)->\(dp)")
+        }
+        #expect(!BridgeFilter.allowsOutbound(udpFrame(from: other, to: .broadcast, "192.168.1.50", "192.168.1.1"), mac: mac, ip: mine))
+        #expect(!BridgeFilter.allowsOutbound(udpFrame(from: mac, to: .broadcast, "192.168.1.51", "192.168.1.1"), mac: mac, ip: mine))
+        #expect(!BridgeFilter.allowsOutbound(arp(mac, "192.168.1.1"), mac: mac, ip: mine))
+        #expect(!BridgeFilter.allowsOutbound(arp(other, "192.168.1.50"), mac: mac, ip: mine))
+        #expect(!BridgeFilter.allowsOutbound(udpFrame(from: mac, to: .broadcast, "192.168.1.50", "192.168.1.1"), mac: mac, ip: nil))
+        #expect(!BridgeFilter.allowsOutbound(EthernetFrame.build(dst: .broadcast, src: mac, type: 0x88cc, payload: [1]), mac: mac, ip: mine))
+    }
+
+    /// A server reply as a router would send it.
+    func serverReply(_ type: DHCP.MessageType, xid: UInt32, to chaddr: MACAddress48, yiaddr: String, options extra: [UInt8] = []) -> [UInt8] {
+        var b: [UInt8] = [2, 1, 6, 0]
+        b.put32(xid); b.put16(0); b.put16(0)
+        b.put32(0); b.put32(ip(yiaddr)); b.put32(0); b.put32(0)
+        b += chaddr.bytes + [UInt8](repeating: 0, count: 10) + [UInt8](repeating: 0, count: 192)
+        b.put32(0x6382_5363)
+        b += [53, 1, type.rawValue, 1, 4, 255, 255, 255, 0, 3, 4, 192, 168, 1, 1, 6, 8, 1, 1, 1, 1, 8, 8, 8, 8, 51, 4, 0, 0, 0x0e, 0x10, 54, 4, 192, 168, 1, 1]
+        b += extra + [255]
+        let u = UDPDatagram.build(src: ip("192.168.1.1"), dst: ip("192.168.1.50"), srcPort: 67, dstPort: 68, payload: b)
+        return EthernetFrame.build(dst: chaddr, src: MACAddress48.local(1), type: EtherType.ipv4,
+                                   payload: IPv4Packet.build(src: ip("192.168.1.1"), dst: ip("192.168.1.50"), proto: IPProto.udp, payload: u))
+    }
+
+    @Test func readsALease() throws {
+        let r = try #require(DHCP.reply(serverReply(.ack, xid: 77, to: mac, yiaddr: "192.168.1.50"), mac: mac))
+        #expect(r.type == .ack && r.xid == 77)
+        #expect(r.lease == DHCP.Lease(address: ip("192.168.1.50"), prefix: 24, router: ip("192.168.1.1"), dns: [ip("1.1.1.1"), ip("8.8.8.8")], seconds: 3600, server: ip("192.168.1.1")))
+    }
+
+    @Test func leaseValidation() {
+        func lease(_ a: String, _ p: Int, router: String? = "192.168.1.1", dns: [String] = ["192.168.1.1"]) -> DHCP.Lease {
+            DHCP.Lease(address: ip(a), prefix: p, router: router.map(ip), dns: dns.map(ip), seconds: 3600, server: ip("192.168.1.1"))
+        }
+        #expect(lease("192.168.1.50", 24).validated() == lease("192.168.1.50", 24))
+        for (a, p) in [("0.0.0.0", 24), ("255.255.255.255", 24), ("127.0.0.5", 8), ("224.0.0.9", 24), ("192.168.1.0", 24), ("192.168.1.255", 24), ("192.168.1.50", 31), ("192.168.1.50", 4)] {
+            #expect(lease(a, p).validated() == nil, "\(a)/\(p)")
+        }
+        #expect(lease("192.168.1.50", 24, router: "10.0.0.1").validated()?.router == nil)
+        #expect(lease("192.168.1.50", 24, router: "192.168.1.50").validated()?.router == nil)
+        #expect(lease("192.168.1.50", 24, dns: ["0.0.0.0", "127.0.0.1", "224.0.0.251", "1.1.1.1"]).validated()?.dns == [ip("1.1.1.1")])
+    }
+
+    @Test func ignoresRepliesForOthersAndMalformedOnes() {
+        #expect(DHCP.reply(serverReply(.ack, xid: 1, to: MACAddress48.local(0x99), yiaddr: "192.168.1.50"), mac: mac) == nil)
+        #expect(DHCP.reply(udpFrame(from: macA, to: mac, "192.168.1.1", "192.168.1.50"), mac: mac) == nil)
+        // A non-contiguous mask; then every truncation.
+        #expect(DHCP.reply(serverReply(.ack, xid: 1, to: mac, yiaddr: "192.168.1.50", options: [1, 4, 255, 0, 255, 0]), mac: mac) == nil)
+        let good = serverReply(.ack, xid: 1, to: mac, yiaddr: "192.168.1.50")
+        for n in stride(from: 0, through: good.count, by: 7) { _ = DHCP.reply(Array(good.prefix(n)), mac: mac) }
+    }
+
+    @Test func buildsBroadcastRequests() throws {
+        let f = DHCP.frame(.request, xid: 0xabcd, mac: mac, requested: ip("192.168.1.50"), server: ip("192.168.1.1"), hostname: "hako-x")
+        let eth = try #require(EthernetFrame(f))
+        let p = try #require(IPv4Packet(eth.payload))
+        let u = try #require(UDPDatagram(p.payload))
+        #expect(eth.dst == .broadcast && eth.src == mac && p.src == 0 && p.dst == 0xffff_ffff && u.srcPort == 68 && u.dstPort == 67)
+        #expect(u.payload.u32(4) == 0xabcd && u.payload.mac(28) == mac && u.payload.u32(236) == 0x6382_5363)
+        #expect(Checksum.finish(Checksum.add(u.payload.count > 0 ? p.payload : [], to: Checksum.pseudo(src: 0, dst: 0xffff_ffff, proto: IPProto.udp, length: p.payload.count))) == 0)
+    }
+}
