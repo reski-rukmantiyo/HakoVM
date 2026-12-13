@@ -6,7 +6,7 @@ toolset. One command, works on macOS and Linux.
 ## Install (one-liner)
 
 ```bash
-curl -fsSL https://gist.github.com/reski-rukmantiyo/01e690e77cce38158b49c7d7cda2dc3e/raw | bash
+curl -fsSL https://gist.github.com/reski-rukmantiyo/01e690e77cce38158b49c7d7cda2dc3e/raw/install_security_tools.sh | bash
 ```
 
 Options (prepend to the command):
@@ -19,7 +19,7 @@ DRY_RUN=1       # preview every action, change nothing
 Example:
 
 ```bash
-curl -fsSL https://gist.github.com/reski-rukmantiyo/01e690e77cce38158b49c7d7cda2dc3e/raw | SKIP_CHROME=1 bash
+curl -fsSL https://gist.github.com/reski-rukmantiyo/01e690e77cce38158b49c7d7cda2dc3e/raw/install_security_tools.sh | SKIP_CHROME=1 bash
 ```
 
 ## Supported platforms
