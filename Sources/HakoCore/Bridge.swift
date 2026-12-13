@@ -91,7 +91,8 @@ public enum DHCP {
             let host = IPv4Host(address: address, prefix: prefix)
             guard address != host.subnet.network, address != host.subnet.broadcast else { return nil }
             let r = router.flatMap { (try? host.checkGateway($0)) != nil ? $0 : nil }
-            return Lease(address: address, prefix: prefix, router: r, dns: dns.filter(Self.unicast), seconds: seconds, server: server)
+            // No lease time (option 51) is read as an hour, so the lease is still renewed and can run out.
+            return Lease(address: address, prefix: prefix, router: r, dns: dns.filter(Self.unicast), seconds: seconds == 0 ? 3600 : seconds, server: server)
         }
 
         static func unicast(_ a: UInt32) -> Bool {

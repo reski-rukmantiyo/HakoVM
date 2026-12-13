@@ -22,7 +22,6 @@ final class EgressGateway: NetAttachment, @unchecked Sendable {
     static let guestMAC = MACAddress48.local(guestIP)
     static let maxFlows = 256
     static let maxLookups = 32
-    static let maxResolved = 4096
 
     static var profilesDir: URL { Env.root.appending(path: "egress") }
     static var logPath: URL { Env.root.appending(path: "egress.log") }
@@ -67,10 +66,8 @@ final class EgressGateway: NetAttachment, @unchecked Sendable {
         init(tcp: TCPFlow, sock: Int32, names: Set<String>) { self.tcp = tcp; self.sock = sock; self.names = names }
     }
     private var flows: [Key: Flow] = [:]
-    /// Address -> the allowed names DNS returned it for, oldest first in `resolvedOrder`.
-    /// Kept for the VM's life, up to `maxResolved` addresses; DNS TTLs are not followed.
-    private var resolved: [UInt32: Set<String>] = [:]
-    private var resolvedOrder: [UInt32] = []
+    /// Address -> the allowed names DNS returned it for. DNS TTLs are not followed.
+    private var resolved = ResolvedNames()
     private var ipID: UInt16 = 0
     private var hostAddresses: Set<UInt32> = []
     private var vmnetSubnets: [IPv4Subnet] = []
@@ -139,7 +136,7 @@ final class EgressGateway: NetAttachment, @unchecked Sendable {
     private func refusal(_ ip: UInt32) -> String? {
         // An answer inside the guest's own subnet would be on-link for it, and unreachable.
         if IPv4Subnet(network: ip, prefix: Self.subnet.prefix).network == Self.subnet.network { return "the egress network's own subnet" }
-        return EgressAddressPolicy.refusal(ip, hostAddresses: hostAddresses, vmnetSubnets: vmnetSubnets)
+        return EgressAddressPolicy.refusal(ip, hostAddresses: hostAddresses, vmnetSubnets: vmnetSubnets, allowPrivate: profile.allowPrivate)
     }
 
     // MARK: the loop
@@ -270,11 +267,7 @@ final class EgressGateway: NetAttachment, @unchecked Sendable {
                 log.refused(sandbox: sandbox, profile: profileName, what: "dns", target: "\(q.name) -> \(IPv4Subnet.format(a))", port: 53, reason: why)
             } else {
                 usable.append(a)
-                if resolved[a] == nil {
-                    resolvedOrder.append(a)
-                    if resolvedOrder.count > Self.maxResolved { resolved[resolvedOrder.removeFirst()] = nil }
-                }
-                resolved[a, default: []].insert(q.name)
+                resolved.remember(q.name, for: a)
             }
         }
         reply(q, port: port, usable.isEmpty ? q.response(.nameError) : q.response(.ok, addresses: usable))
@@ -333,9 +326,12 @@ final class EgressGateway: NetAttachment, @unchecked Sendable {
             log.refused(sandbox: sandbox, profile: profileName, what: "tcp", target: target, port: seg.dstPort, reason: why)
             emit(tcp.abort(), k)
         }
-        if let why = refusal(dst) { refuse(why); return }
-        guard let names = resolved[dst] else { refuse("address not returned by DNS for an allowed name"); return }
+        guard let names = resolved.names(for: dst) else { refuse("address not returned by DNS for an allowed name"); return }
         guard flows.count < Self.maxFlows else { refuse("too many connections"); return }
+        // The Mac may have gained this address since DNS answered. Refreshed only for
+        // a SYN that would otherwise connect, so a SYN flood costs no interface walks.
+        refreshHostAddresses()
+        if let why = refusal(dst) { refuse(why); return }
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         guard sock >= 0 else { emit(tcp.abort(), k); return }
         _ = fcntl(sock, F_SETFD, FD_CLOEXEC)
@@ -430,6 +426,7 @@ final class RefusalLog: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     static let limit = 1000
+    static let maxBytes: off_t = 10 << 20
 
     init(path: String) { self.path = path }
 
@@ -446,6 +443,14 @@ final class RefusalLog: @unchecked Sendable {
         }
         guard let line, var data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]) else { return }
         data.append(0x0A)
+        // Many short-lived sandboxes add up: past `maxBytes` the log moves to egress.log.1.
+        // Under a lock shared by every hako process, so two of them never rotate twice.
+        let lockFD = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { return }
+        defer { Darwin.close(lockFD) }
+        flock(lockFD, LOCK_EX)
+        var st = stat()
+        if stat(path, &st) == 0, st.st_size > Self.maxBytes { rename(path, path + ".1") }
         let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         guard fd >= 0 else { return }
         _ = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }

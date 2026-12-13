@@ -16,7 +16,7 @@ information for one command. For worked examples, read
 | [`ls`](#hako-ls) | List running sandboxes and saved commits |
 | [`pull`](#hako-pull) | Fetch an image into the local store |
 | [`commit`](#hako-commit) | List, save, remove or grow committed disks |
-| [`network`](#hako-network) | Create, list or remove named NAT networks |
+| [`network`](#hako-network) | Create, list or remove named NAT and internal networks |
 | [`mcp`](#hako-mcp) | Serve hako as an MCP tool server on stdio |
 | [`bench`](#hako-bench) | Measure boot, exec and stop times |
 | [`gc`](#hako-gc) | Remove leftovers from crashed runs and rebuildable caches |

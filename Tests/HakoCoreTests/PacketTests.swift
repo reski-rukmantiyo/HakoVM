@@ -133,16 +133,40 @@ private func udpFrame(from mac: MACAddress48, to dmac: MACAddress48, _ sip: Stri
         #expect(try EgressProfile.parse(Data(#"{"hosts": ["x.org"]}"#.utf8)).allows("x.org"))
         #expect(try EgressProfile.parse(Data(#"{"hosts": ["x.org"]}"#.utf8)).tlsOnly == false)
         #expect(try EgressProfile.parse(Data(#"{"hosts": ["x.org"], "tlsOnly": true}"#.utf8)).tlsOnly)
+        #expect(try EgressProfile.parse(Data(#"{"hosts": ["x.org"]}"#.utf8)).allowPrivate == false)
+        #expect(try EgressProfile.parse(Data(#"{"hosts": ["x.org"], "allowPrivate": true}"#.utf8)).allowPrivate)
     }
 
     @Test func addressPolicy() {
         let host: Set<UInt32> = [ip("192.168.68.54")], vmnet = [try! IPv4Subnet.parse("192.168.100.0/24")]
         for (a, refused) in [("127.0.0.1", true), ("127.9.9.9", true), ("0.0.0.0", true), ("169.254.169.254", true), ("224.0.0.1", true),
                              ("255.255.255.255", true), ("192.168.68.54", true), ("192.168.100.7", true),
-                             ("192.168.68.1", false), ("104.20.23.154", false), ("10.1.2.3", false)] {
+                             ("192.168.68.1", true), ("10.1.2.3", true), ("172.20.0.1", true), ("100.100.1.1", true),
+                             ("104.20.23.154", false), ("172.32.0.1", false), ("100.128.0.1", false), ("198.18.0.5", false)] {
             #expect((EgressAddressPolicy.refusal(ip(a), hostAddresses: host, vmnetSubnets: vmnet) != nil) == refused, "\(a)")
         }
+        // allowPrivate opens the private ranges, not the Mac or vmnet.
+        for (a, refused) in [("192.168.68.1", false), ("10.1.2.3", false), ("100.100.1.1", false), ("192.168.68.54", true), ("192.168.100.7", true), ("127.0.0.1", true)] {
+            #expect((EgressAddressPolicy.refusal(ip(a), hostAddresses: host, vmnetSubnets: vmnet, allowPrivate: true) != nil) == refused, "\(a)")
+        }
         #expect(EgressAddressPolicy.refusal(ip("192.168.68.54"), hostAddresses: host, vmnetSubnets: vmnet) == "an address of this Mac")
+    }
+
+    @Test func resolvedNamesStayBounded() {
+        var r = ResolvedNames(maxAddresses: 3, maxNamesPerAddress: 2, maxNames: 5)
+        r.remember("a.x", for: 1); r.remember("b.x", for: 1); r.remember("c.x", for: 1); r.remember("a.x", for: 1)
+        #expect(r.names(for: 1) == ["a.x", "b.x"] && r.nameCount == 2)
+        r.remember("d.x", for: 2); r.remember("e.x", for: 2); r.remember("f.x", for: 3)
+        #expect(r.nameCount == 5 && r.addressCount == 3)
+        // A sixth name pushes out the oldest address and its two names.
+        r.remember("g.x", for: 3)
+        #expect(r.names(for: 1) == nil && r.nameCount == 4 && r.names(for: 3) == ["f.x", "g.x"])
+        r.remember("h.x", for: 4)
+        #expect(r.addressCount == 3 && r.names(for: 2) != nil)
+        // A guest asking for endless names keeps the cache at its limits.
+        var big = ResolvedNames()
+        for i in 0..<100_000 { big.remember("r\(i).zone.example", for: UInt32(i % 7)) }
+        #expect(big.nameCount <= 16384 && big.addressCount == 7)
     }
 
     static func query(_ name: String, type: UInt16 = DNSQuery.typeA, flags: UInt16 = 0x0100) -> [UInt8] {
@@ -429,6 +453,8 @@ private func udpFrame(from mac: MACAddress48, to dmac: MACAddress48, _ sip: Stri
             DHCP.Lease(address: ip(a), prefix: p, router: router.map(ip), dns: dns.map(ip), seconds: 3600, server: ip("192.168.1.1"))
         }
         #expect(lease("192.168.1.50", 24).validated() == lease("192.168.1.50", 24))
+        let noTime = DHCP.Lease(address: ip("192.168.1.50"), prefix: 24, router: nil, dns: [], seconds: 0, server: ip("192.168.1.1"))
+        #expect(noTime.validated()?.seconds == 3600)
         for (a, p) in [("0.0.0.0", 24), ("255.255.255.255", 24), ("127.0.0.5", 8), ("224.0.0.9", 24), ("192.168.1.0", 24), ("192.168.1.255", 24), ("192.168.1.50", 31), ("192.168.1.50", 4)] {
             #expect(lease(a, p).validated() == nil, "\(a)/\(p)")
         }

@@ -185,7 +185,7 @@ public struct IPv4Subnet: Equatable, Hashable, Sendable, CustomStringConvertible
         guard o.count == 4 else { return nil }
         var v: UInt32 = 0
         for part in o {
-            guard !part.isEmpty, part.count <= 3, part.allSatisfy(\.isASCII), let n = UInt32(part), n <= 255 else { return nil }
+            guard !part.isEmpty, part.count <= 3, part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let n = UInt32(part), n <= 255 else { return nil }
             v = v << 8 | n
         }
         return v

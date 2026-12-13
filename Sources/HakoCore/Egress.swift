@@ -13,23 +13,31 @@ import Foundation
 /// to a listed name's address can carry any `Host` header, so on a shared CDN
 /// address it reaches every site there. `"tlsOnly": true` refuses connections
 /// that do not start with a TLS ClientHello.
+///
+/// A listed name that resolves to a private, VPN or CGNAT address is refused,
+/// since split-horizon DNS or a wildcard zone the guest controls could point it at
+/// the LAN or an intranet. `"allowPrivate": true` lets such addresses through.
 public struct EgressProfile: Codable, Equatable, Sendable {
     public let hosts: [String]
     public let tlsOnly: Bool
+    public let allowPrivate: Bool
 
-    public init(hosts: [String], tlsOnly: Bool = false) throws {
+    public init(hosts: [String], tlsOnly: Bool = false, allowPrivate: Bool = false) throws {
         self.hosts = try hosts.map(Self.normalizePattern)
         self.tlsOnly = tlsOnly
+        self.allowPrivate = allowPrivate
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(hosts: try c.decode([String].self, forKey: .hosts), tlsOnly: try c.decodeIfPresent(Bool.self, forKey: .tlsOnly) ?? false)
+        try self.init(hosts: try c.decode([String].self, forKey: .hosts),
+                      tlsOnly: try c.decodeIfPresent(Bool.self, forKey: .tlsOnly) ?? false,
+                      allowPrivate: try c.decodeIfPresent(Bool.self, forKey: .allowPrivate) ?? false)
     }
 
     public static func parse(_ data: Data) throws -> EgressProfile {
         do { return try JSONDecoder().decode(EgressProfile.self, from: data) } catch let e as HakoError { throw e } catch {
-            throw HakoError("an egress profile is a JSON object {\"hosts\": [\"example.com\", \"*.example.org\"], \"tlsOnly\": false}")
+            throw HakoError("an egress profile is a JSON object {\"hosts\": [\"example.com\", \"*.example.org\"], \"tlsOnly\": false, \"allowPrivate\": false}")
         }
     }
 
@@ -71,14 +79,50 @@ public enum EgressAddressPolicy {
         (0xf000_0000, 4, "reserved"),
     ]
 
+    /// RFC 1918, CGNAT (Tailscale and other VPNs) and IETF protocol assignments.
+    static let privateRanges: [(UInt32, Int)] = [
+        (0x0a00_0000, 8), (0xac10_0000, 12), (0xc0a8_0000, 16), (0x6440_0000, 10), (0xc000_0000, 24),
+    ]
+
     /// Why `ip` is refused, or nil. `hostAddresses` are the Mac's interface addresses,
     /// `vmnetSubnets` the subnets of its live vmnet bridges (every NAT or host-only network
     /// that has VMs on it has one).
-    public static func refusal(_ ip: UInt32, hostAddresses: Set<UInt32>, vmnetSubnets: [IPv4Subnet]) -> String? {
+    public static func refusal(_ ip: UInt32, hostAddresses: Set<UInt32>, vmnetSubnets: [IPv4Subnet], allowPrivate: Bool = false) -> String? {
         if hostAddresses.contains(ip) { return "an address of this Mac" }
         for (net, prefix, why) in alwaysBlocked where IPv4Subnet(network: ip, prefix: prefix).network == net { return why }
         if vmnetSubnets.contains(where: { IPv4Subnet(network: ip, prefix: $0.prefix).network == $0.network }) { return "a vmnet subnet" }
+        if !allowPrivate, privateRanges.contains(where: { IPv4Subnet(network: ip, prefix: $0.1).network == $0.0 }) {
+            return "a private or VPN address (the profile does not set allowPrivate)"
+        }
         return nil
+    }
+}
+
+/// Which allowed names DNS returned each address for: what an egress connection
+/// to that address may name in its TLS ClientHello. Bounded, because a wildcard
+/// over a zone that answers every name would otherwise let the guest grow the
+/// gateway without end. Oldest addresses go first when a limit is reached; an
+/// address at its limit of names keeps the ones it has.
+public struct ResolvedNames: Sendable {
+    public let maxAddresses: Int, maxNamesPerAddress: Int, maxNames: Int
+    private var names: [UInt32: Set<String>] = [:]
+    private var order: [UInt32] = []
+    public private(set) var nameCount = 0
+
+    public init(maxAddresses: Int = 4096, maxNamesPerAddress: Int = 16, maxNames: Int = 16384) {
+        self.maxAddresses = maxAddresses; self.maxNamesPerAddress = maxNamesPerAddress; self.maxNames = maxNames
+    }
+
+    public var addressCount: Int { order.count }
+    public func names(for a: UInt32) -> Set<String>? { names[a] }
+
+    public mutating func remember(_ name: String, for a: UInt32) {
+        if names[a] == nil { order.append(a); names[a] = [] }
+        guard names[a]!.count < maxNamesPerAddress, names[a]!.insert(name).inserted else { return }
+        nameCount += 1
+        while order.count > maxAddresses || nameCount > maxNames {
+            nameCount -= names.removeValue(forKey: order.removeFirst())?.count ?? 0
+        }
     }
 }
 

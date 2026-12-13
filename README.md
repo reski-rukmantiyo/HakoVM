@@ -199,7 +199,8 @@ hako ls                                     # running sandboxes and commits in o
   --image python:3.12-alpine                # any OCI image; short names resolve like Docker
   --from NAME                               # boot a clone of a commit
   --mount /host/dir:/guest[:ro]             # share a directory (repeatable); :ro is enforced by the host
-  --net MODE                                # none | nat (default, = nat:default) | nat:NAME | host-only
+  --net MODE                                # none | nat (default) | nat:NAME | host-only | internal:NAME | egress:PROFILE | bridged:IFACE
+  --ip CIDR --gateway ADDR                  # with bridged: a static address instead of DHCP
   --cpus 2 --memory 1024 --fs-size 2048     # size the VM; with --from, a larger --fs-size grows the disk
   --lean                                    # minimal guest mounts
   --privileged                              # all capabilities in the guest (e.g. dockerd)
@@ -263,6 +264,7 @@ Read the [changelog](CHANGELOG.md) for the defaults that changed.
 |---|---|
 | CLI reference: every command and option | [docs/cli.md](docs/cli.md) |
 | Networking: every `--net` mode, egress profiles, bridged, MCP | [docs/networking.md](docs/networking.md) |
+| Network modes: security audit and SRS check | [docs/network-security-audit.md](docs/network-security-audit.md) |
 | Command examples | [docs/examples.md](docs/examples.md) |
 | Using it from agents (MCP, Claude Code hook, Python, CLI JSON) | [docs/agents.md](docs/agents.md) |
 | RL environments and evals | [docs/rl-environments.md](docs/rl-environments.md) |

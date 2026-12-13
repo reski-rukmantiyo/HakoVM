@@ -98,8 +98,11 @@ boundary is exactly:
 
 - vsock, to `vminitd`, for control and stdio
 - virtiofs shares you pass with `--mount`
-- with `--net nat` (the CLI default) or `host-only`, one virtio-net NIC on a
-  vmnet network
+- with `--net host-only`, one virtio-net NIC on a vmnet network of its own.
+  Through it the guest reaches Mac services that listen on all interfaces
+- with `nat` (the CLI default), `internal`, `egress` or `bridged`, one
+  virtio-net NIC backed by a socket pair to a hako process that filters every
+  frame. `nat` also reaches Mac services that listen on all interfaces
 - nothing else. There is no serial console to a pty, no clipboard.
 
 ## Networks
@@ -118,6 +121,12 @@ process per network (`internal:NAME` uses the same holder, described below):
    `vmnet_network_copy_serialization`, the next free address and the gateway.
    The VM process rebuilds the network with
    `vmnet_network_create_with_serialization`; no XPC connection is involved.
+   It starts its own interface on it (`vmnet_interface_start_with_network`)
+   and relays frames between that interface and the guest's file-handle NIC
+   through `BridgeFilter` (`VmnetPort`, the same relay as `bridged`): only
+   IPv4 and ARP from the vmnet MAC and the allocated address go out. Without
+   it, a guest could answer ARP for the gateway and intercept the other VMs
+   on the network.
 4. The VM process keeps the connection open while the VM runs. When it closes,
    also by a crash, the address goes back to the pool.
 

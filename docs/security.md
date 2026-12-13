@@ -203,6 +203,8 @@ Each was reproduced against 0.4.0 in a VM before it was fixed.
 | N5 | From `internal`, reach the internet, the gateway or the Mac; send from another IP or MAC | None of it. Only the peers on the same internal network answer. |
 | N6 | From `egress`, resolve another name, connect to an address directly, use another DNS server, send a TLS server name the address was not resolved for, or use a listed name that resolves to 127.0.0.1 | All refused and logged. The listed name works over HTTP and HTTPS. |
 | N7 | From `bridged`, send from another address or MAC | Neither gets out; the leased address reaches the router. IPv6 and DHCP from the guest do not get out either (checked by hand and in unit tests). |
+| N8 | Use `--net` with `--network`, a missing network, a name with `../`, a NAT name for an internal network, or remove a network with members | Each exits 125; `hako ps` shows the member's mode. |
+| N9 | From `nat`, answer ARP for the gateway and send from a neighbour's address | The neighbour keeps the real gateway MAC; neither gets out. |
 | G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | No connection. Only the framework's agent port is wired. |
 | G5 | Fill the guest disk past its size | Stops at `--fs-size`. The host file is sparse. |
 | G6 | Fork bomb plus CPU spin under `--timeout` | Stopped at the timeout (4.3 s for a 4 s limit), reported as a timeout. |
@@ -224,6 +226,10 @@ forwarded unless you pass `--env`.
   untrusted VMs a NAT network of their own (`hako network create`). For MCP,
   `--allow-net nat:NAME` confines every tool call to that network; plain
   `--allow-net nat` puts model-driven VMs on `nat:default` with the CLI's.
+  VMs on one NAT network reach each other on every port, but cannot pose as
+  the gateway or as each other: hako filters their ARP and source addresses.
+  A NAT guest also reaches whatever the Mac routes to: the LAN, and a VPN or
+  tailnet the Mac is on.
   `egress:PROFILE` limits a guest to the host names you list.
 - **Egress checks names and addresses, not content.** A listed name on a shared
   CDN address reaches other sites at that address too. Plain HTTP can send any
@@ -232,10 +238,13 @@ forwarded unless you pass `--env`.
   then the gateway sees the TLS server name, not the HTTP `Host` header inside
   the encrypted stream, so domain fronting works wherever the CDN allows it, and
   Encrypted ClientHello hides the real name. A ClientHello split over several
-  TLS records is refused. A listed name that resolves to a LAN address is
-  reached; loopback, the Mac's own addresses and live vmnet subnets are not.
-  An address stays allowed for the VM's life once DNS returned it (up to 4,096
-  addresses; TTLs are not followed). The profile is read when the VM boots.
+  TLS records is refused. A listed name that resolves to a private, VPN or
+  CGNAT address (10/8, 172.16/12, 192.168/16, 100.64/10) is refused unless the
+  profile sets `"allowPrivate": true`; loopback, the Mac's own addresses and
+  live vmnet subnets are refused always. Any port of an allowed address is
+  reached (SSH to an allowed Git host, for example). An address stays allowed
+  for the VM's life once DNS returned it (up to 4,096 addresses and 16
+  names each; TTLs are not followed). The profile is read when the VM boots.
   Only TCP and DNS leave; DNS answers are A records only (no IPv6).
 - **`bridged` puts the guest on your LAN.** It reaches every device on it and
   the Mac's own services, and they reach it. hako keeps it to its own MAC and

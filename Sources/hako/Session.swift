@@ -147,8 +147,8 @@ actor Session {
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
         trace("network \(spec.net)")
         var lease: NetAttachment? = nil
-        // nat and host-only go through ContainerManager; internal, egress and bridged put
-        // a file-handle NIC in the configuration themselves (an internal network has no gateway).
+        // host-only goes through ContainerManager; every other mode puts a file-handle
+        // NIC in the configuration itself (an internal network has no gateway).
         var network: Network? = nil
         var nic: FileHandleNIC? = nil
         var dns: [String] = []
@@ -160,8 +160,8 @@ actor Session {
             let mode = spec.net
             let l = try await blocking { try NetLease.join(mode, sandbox: id) }
             lease = l
-            network = l.network
             nic = l.nic
+            dns = l.dns
         case .egress(let profile):
             let g = try EgressGateway(profile: profile, sandbox: name ?? id)
             lease = g
@@ -170,7 +170,7 @@ actor Session {
         case .bridged(let iface):
             let host = try spec.ip.map(IPv4Host.parse)
             let gw = spec.gateway.flatMap(IPv4Subnet.address)
-            let p = try await blocking { try BridgedPort(interface: iface, host: host, gateway: gw, sandbox: name ?? id) }
+            let p = try await blocking { try VmnetPort(uplink: .bridged(iface), host: host, gateway: gw, sandbox: name ?? id) }
             lease = p
             nic = p.nic
             dns = p.dns
@@ -509,7 +509,8 @@ actor Session {
         }
         let vmGone = !vmStopFailed
         // A VM that may still run keeps its address until this process exits.
-        if vmGone { lease?.close() } else { lease?.park() }
+        // Closing stops a vmnet interface and joins its relay thread: off the actor's thread.
+        if vmGone { let l = lease; await blocking { l?.close() } } else { lease?.park() }
         // Clean up the shares once the VM is gone and no other sandbox uses them. If
         // the VM could not be confirmed stopped, the clean-up waits for this process
         // to exit (the share watcher does it then).

@@ -15,7 +15,9 @@ import XPC
 //
 // A NAT network is a vmnet shared-mode network. The holder creates it and
 // sends its serialization; vmnet_network_create_with_serialization rebuilds it
-// in the VM's process, so no XPC connection is needed.
+// in the VM's process, so no XPC connection is needed. The VM's process starts
+// its own interface on it and relays frames through `BridgeFilter` (VmnetPort),
+// so a guest cannot answer ARP for the gateway or send from a neighbour's address.
 //
 // An internal network is a userspace switch in the holder (SwitchPlane). The
 // holder sends the VM one end of a datagram socket pair with the reply and
@@ -53,11 +55,20 @@ enum Networks {
         for f in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where f.hasSuffix(".json") && !f.hasPrefix(".") {
             let name = String(f.dropLast(5))
             guard let d = try? Data(contentsOf: dir.appending(path: f)), let m = try? dec.decode(Meta.self, from: d), m.name == name else { continue }
-            if Holders.lockHeld((try? path(name, "hold")) ?? "") == true {
+            // The files go only while this process holds the lock: a holder starting under
+            // the same name waits for it (it retries for a second), so its socket is not
+            // removed after it binds. Lock files stay: removing one that someone holds
+            // would let a second holder start.
+            let hold = open((try? path(name, "hold")) ?? "", O_RDONLY | O_CLOEXEC)
+            defer { if hold >= 0 { Darwin.close(hold) } }
+            // A lock file that cannot be opened for another reason (too many open files)
+            // says nothing about its holder: leave that network alone.
+            if hold < 0 && errno != ENOENT { live.append(m); continue }
+            if hold >= 0 && flock(hold, LOCK_EX | LOCK_NB) != 0 {
                 live.append(m)
             } else {
-                // Lock files stay: removing one that someone holds would let a second holder start.
                 for ext in ["json", "sock", "log"] { if let p = try? path(name, ext) { unlink(p) } }
+                if hold >= 0 { flock(hold, LOCK_UN) }
                 reaped.append(name)
             }
         }
@@ -154,13 +165,14 @@ final class NetLease: NetAttachment, @unchecked Sendable {
     /// The VM's end of an internal network's frame socket.
     private var frames: Int32
     private let lock = NSLock()
-    /// For a NAT network: what to hand ContainerManager.
-    let network: LeasedNetwork?
-    /// For an internal network: the NIC to put in the container's configuration.
-    let nic: FileHandleNIC?
+    /// For a NAT network: the filtered vmnet interface behind `nic`.
+    private let port: VmnetPort?
+    /// The NIC to put in the container's configuration.
+    let nic: FileHandleNIC
+    let dns: [String]
 
-    private init(fd: Int32, frames: Int32 = -1, network: LeasedNetwork?, nic: FileHandleNIC?) {
-        self.fd = fd; self.frames = frames; self.network = network; self.nic = nic
+    private init(fd: Int32, frames: Int32 = -1, port: VmnetPort?, nic: FileHandleNIC, dns: [String] = []) {
+        self.fd = fd; self.frames = frames; self.port = port; self.nic = nic; self.dns = dns
     }
 
     /// Joins network `mode` (`nat:NAME` or `internal:NAME`), starting `nat:default` first if it is not running.
@@ -193,7 +205,7 @@ final class NetLease: NetAttachment, @unchecked Sendable {
                 }
                 do {
                     let nic = try FileHandleNIC(fd: frames, address: addr, prefix: prefix, gateway: nil, mac: m)
-                    return NetLease(fd: fd, frames: frames, network: nil, nic: nic)
+                    return NetLease(fd: fd, frames: frames, port: nil, nic: nic)
                 } catch { Darwin.close(frames); throw error }
             }
             fds.forEach { Darwin.close($0) }
@@ -206,9 +218,12 @@ final class NetLease: NetAttachment, @unchecked Sendable {
             guard let ref = vmnet_network_create_with_serialization(dict, &status), status == .VMNET_SUCCESS else {
                 throw HakoError("could not attach to network \(name) (vmnet status \(status.rawValue))")
             }
-            let iface = VmnetNetwork.Interface(reference: ref, ipv4Address: try CIDRv4("\(IPv4Subnet.format(addr))/\(prefix)"),
-                                               ipv4Gateway: try IPv4Address(gw))
-            return NetLease(fd: fd, network: LeasedNetwork(interface: iface), nic: nil)
+            // vmnet_network_create_with_serialization returns a retained CF object, and
+            // a started interface takes its own reference: this one goes once start returns.
+            defer { Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(ref)).release() }
+            guard let gateway = IPv4Subnet.address(gw) else { throw HakoError("network \(name) sent an incomplete reply") }
+            let port = try VmnetPort(uplink: .network(ref, name), host: IPv4Host(address: addr, prefix: prefix), gateway: gateway, sandbox: id)
+            return NetLease(fd: fd, port: port, nic: port.nic, dns: [gw])
         } catch {
             Darwin.close(fd)
             throw error
@@ -219,6 +234,8 @@ final class NetLease: NetAttachment, @unchecked Sendable {
 
     /// Gives the address back. Call once the VM has stopped.
     func close() {
+        // The interface first: no frame from this VM may go out once its address is free.
+        port?.close()
         lock.withLock {
             if fd >= 0 { Darwin.close(fd); fd = -1 }
             if frames >= 0 { Darwin.close(frames); frames = -1 }
@@ -242,13 +259,6 @@ protocol NetAttachment: AnyObject, Sendable {
     func close()
     /// Keeps it until this process exits: for a VM that may still be running.
     func park()
-}
-
-/// A `Network` with one interface, allocated by a NAT network's holder.
-struct LeasedNetwork: Network {
-    let interface: VmnetNetwork.Interface
-    func createInterface(_ id: String) throws -> Interface? { interface }
-    func releaseInterface(_ id: String) throws {}
 }
 
 /// The background process behind one named network. Not for direct use.

@@ -71,7 +71,9 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
 - `--net` (`NetMode` in HakoCore) defaults to `nat:default` in the CLI and to
   `none` in `SandboxSpec`, MCP and the hook. `nat:NAME` joins a vmnet network
   held by a `_net-hold` process (`Net.swift`); the VM process rebuilds it from
-  the serialization bytes and holds its address while its socket stays open.
+  the serialization bytes, holds its address while its socket stays open, and
+  relays the guest's frames through `BridgeFilter` (`VmnetPort`, Bridge.swift):
+  shared NAT networks are not trusted L2, a guest would otherwise ARP-spoof the gateway.
   A dead holder takes its network down. `host-only` is a per-process
   `VmnetNetwork(mode: .VMNET_HOST_MODE)`. MCP never grants `host-only` or
   `bridged`. NAT and host-only guests reach host services bound to all interfaces.

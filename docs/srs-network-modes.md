@@ -71,8 +71,8 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
   an alias for `--allow-net nat`. `nat:NAME` in the list allows that NAT
   network only; a call asking for plain `nat` gets the first NAT network
   listed. This lets the operator keep model-driven VMs off `nat:default`.
-- **FR-14.** MCP tools accept `net` as a string. `network: true` maps to
-  `nat:default`. A mode not in `--allow-net` is refused.
+- **FR-14.** MCP tools accept `net` as a string. `network: true` means plain
+  `nat`: the first NAT network in `--allow-net` (FR-13). A mode not in `--allow-net` is refused.
 - **FR-15.** `host-only` and `bridged` are never accepted from MCP clients,
   whatever the flags.
 
@@ -115,6 +115,9 @@ As built (phases 2 and 3):
 
 ### 3.5 Functional: phase 4 (`bridged`)
 
+FR-24 to FR-27 below are the original plan. They are superseded by the
+"As built" notes that follow them.
+
 - **FR-24.** Bridged networking needs an optional root helper, installed by
   `hako setup --bridged-helper` and never by the default install or
   `install.sh`.
@@ -155,6 +158,12 @@ As built (phase 4), replacing FR-24 to FR-27:
   is broadcast (RFC 2131 says unicast; most servers accept both). If the server
   refuses a renewal, or the lease runs out unrenewed, the guest's IPv4 stops
   leaving: the address may be someone else's by then.
+- **NAT is filtered too (security audit, 2026-12-13).** A guest with the
+  default `CAP_NET_RAW` could answer ARP for the gateway of a shared NAT
+  network and intercept its neighbours (tested). NAT VMs now start their own
+  interface on the holder's network (`vmnet_interface_start_with_network`)
+  and relay through the same `BridgeFilter`. VM-to-VM throughput on NAT fell
+  from 1.1–1.3 GB/s to 235–250 MB/s; internet throughput is unchanged.
 - `bridged:IFACE` takes the interfaces `vmnet_copy_shared_interface_list`
   returns (on a Mac mini: `en0`, `en1`). Each start gets a new MAC from vmnet,
   so the address may differ between runs.
@@ -173,7 +182,8 @@ As built (phase 4), replacing FR-24 to FR-27:
 - **DR-4.** Egress profiles are files under `~/.hako/egress/PROFILE.json`
   (allowed hostnames, optional wildcard suffixes):
   `{"hosts": ["pypi.org", "*.pythonhosted.org"]}`. `*.x.org` matches names
-  below `x.org`, not `x.org` itself.
+  below `x.org`, not `x.org` itself. An optional `"tlsOnly": true` refuses
+  connections that do not start with a TLS ClientHello.
 
 ### 3.7 Non-functional
 

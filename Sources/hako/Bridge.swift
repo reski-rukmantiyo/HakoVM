@@ -4,14 +4,25 @@ import Foundation
 import HakoCore
 import vmnet
 
-// `--net bridged:IFACE`: the VM's process opens a vmnet bridged-mode interface
-// on the Mac's IFACE and relays frames between it and the guest's NIC. No root
-// helper is needed: vmnet accepts bridged mode from a process with the
-// virtualization entitlement. hako takes the guest's address by DHCP (or uses
-// `--ip`), renews the lease while the VM runs, and lets out only frames from the
-// guest's own MAC and that address (`BridgeFilter`): no IPv6, no DHCP from the guest.
+// A vmnet interface in the VM's process, relayed to the guest's NIC through
+// `BridgeFilter`: only frames from the guest's own MAC and address go out, no
+// IPv6, no DHCP from the guest. Two uplinks use it:
+//
+// - `--net bridged:IFACE`: a bridged-mode interface on the Mac's IFACE. No root
+//   helper is needed: vmnet accepts bridged mode from a process with the
+//   virtualization entitlement. hako takes the guest's address by DHCP (or uses
+//   `--ip`) and renews the lease while the VM runs.
+// - `--net nat:NAME`: an interface on the holder's shared network, with the
+//   address the holder allocated. Without the filter, a guest could answer ARP
+//   for the gateway and sit between the other VMs on the network and the internet.
 
-final class BridgedPort: NetAttachment, @unchecked Sendable {
+final class VmnetPort: NetAttachment, @unchecked Sendable {
+    enum Uplink {
+        case bridged(String)
+        /// A shared network rebuilt from the holder's serialization, and its name.
+        case network(vmnet_network_ref, String)
+    }
+
     let interface: String
     let mac: MACAddress48
     private(set) var nic: FileHandleNIC! = nil
@@ -46,34 +57,50 @@ final class BridgedPort: NetAttachment, @unchecked Sendable {
         return (0..<xpc_array_get_count(list)).compactMap { xpc_array_get_string(list, $0).map { String(cString: $0) } }
     }
 
-    init(interface name: String, host: IPv4Host?, gateway: UInt32?, sandbox: String) throws {
-        let ifaces = Self.bridgeable()
-        guard ifaces.contains(name) else {
-            throw HakoError("cannot bridge to \(name): vmnet bridges \(ifaces.isEmpty ? "no interface on this Mac" : ifaces.joined(separator: ", ")). `networksetup -listallhardwareports` says which is which.")
+    /// `host` nil means DHCP, for a bridged uplink only.
+    init(uplink: Uplink, host: IPv4Host?, gateway: UInt32?, sandbox: String) throws {
+        let name: String, what: String
+        let desc = xpc_dictionary_create(nil, nil, 0)
+        switch uplink {
+        case .bridged(let iface):
+            let ifaces = Self.bridgeable()
+            guard ifaces.contains(iface) else {
+                throw HakoError("cannot bridge to \(iface): vmnet bridges \(ifaces.isEmpty ? "no interface on this Mac" : ifaces.joined(separator: ", ")). `networksetup -listallhardwareports` says which is which.")
+            }
+            name = iface; what = "a bridged interface on \(iface)"
+            xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, UInt64(operating_modes_t.VMNET_BRIDGED_MODE.rawValue))
+            xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, iface)
+        case .network(_, let n):
+            precondition(host != nil, "a shared network's address comes from its holder")
+            name = n; what = "an interface on network \(n)"
+            xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, true)
         }
         interface = name
         hostname = "hako-" + String(sandbox.lowercased().map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }.prefix(50))
 
-        let desc = xpc_dictionary_create(nil, nil, 0)
-        xpc_dictionary_set_uint64(desc, vmnet_operation_mode_key, UInt64(operating_modes_t.VMNET_BRIDGED_MODE.rawValue))
-        xpc_dictionary_set_string(desc, vmnet_shared_interface_name_key, name)
         let started = DispatchSemaphore(value: 0)
         let result = NSLockBox<(vmnet_return_t, String?, Int)>((.VMNET_FAILURE, nil, 1514))
-        guard let ref = vmnet_start_interface(desc, queue, { status, params in
+        let handler: vmnet_start_interface_completion_handler_t = { status, params in
             let mac = params.flatMap { xpc_dictionary_get_string($0, vmnet_mac_address_key) }.map { String(cString: $0) }
             let maxPacket = params.map { Int(xpc_dictionary_get_uint64($0, vmnet_max_packet_size_key)) } ?? 1514
             result.withLock { $0 = (status, mac, maxPacket) }
             started.signal()
-        }) else { throw HakoError("vmnet refused a bridged interface on \(name)") }
+        }
+        let started_: interface_ref?
+        switch uplink {
+        case .bridged: started_ = vmnet_start_interface(desc, queue, handler)
+        case .network(let net, _): started_ = vmnet_interface_start_with_network(net, desc, queue, handler)
+        }
+        guard let ref = started_ else { throw HakoError("vmnet refused \(what)") }
         guard started.wait(timeout: .now() + 10) == .success else {
             _ = vmnet_stop_interface(ref, queue) { _ in }
-            throw HakoError("vmnet did not start a bridged interface on \(name) within 10 s")
+            throw HakoError("vmnet did not start \(what) within 10 s")
         }
         let (status, macText, maxPacket) = result.withLock { $0 }
         guard status == .VMNET_SUCCESS, let macText,
               let mac = MACAddress48(macText.split(separator: ":").compactMap { UInt8($0, radix: 16) }) else {
             _ = vmnet_stop_interface(ref, queue) { _ in }
-            throw HakoError("vmnet refused bridged mode on \(name) (status \(status.rawValue))")
+            throw HakoError("vmnet refused \(what) (status \(status.rawValue))")
         }
         self.ref = ref; self.mac = mac; self.maxPacket = max(1514, maxPacket)
         let pair: (vm: Int32, plane: Int32)
@@ -82,7 +109,7 @@ final class BridgedPort: NetAttachment, @unchecked Sendable {
 
         vmnet_interface_set_event_callback(ref, .VMNET_INTERFACE_PACKETS_AVAILABLE, queue) { [weak self] _, _ in self?.drain() }
         let writer = Thread { [self] in writeLoop() }
-        writer.name = "bridge \(name)"
+        writer.name = "vmnet \(name)"
         writer.start()
 
         do {
@@ -127,6 +154,8 @@ final class BridgedPort: NetAttachment, @unchecked Sendable {
             for i in 0..<Int(n) {
                 let size = min(descs[i].vm_pkt_size, maxPacket)
                 let f = [UInt8](UnsafeRawBufferPointer(start: readBuffer + i * maxPacket, count: size))
+                // Only frames for this guest: if vmnet floods unicast, peers' traffic stops here.
+                guard let eth = EthernetFrame(f), eth.dst == mac || eth.dst.bytes[0] & 1 == 1 else { continue }
                 if let r = DHCP.reply(f, mac: mac), consume(r) { continue }
                 lock.withLock {
                     guard !stopped else { return }
@@ -248,12 +277,15 @@ final class BridgedPort: NetAttachment, @unchecked Sendable {
         let r = exchange(req, xid: xid, want: [.ack, .nak], timeout: 10)
         guard !lock.withLock({ stopped }) else { return }
         guard let r else {
-            // Try again in a minute; the old lease is good until it runs out.
-            if let e = lock.withLock({ expiry }), DispatchTime.now() >= e {
+            // Try again in a minute, or when the lease runs out if that is sooner.
+            let now = DispatchTime.now()
+            guard let e = lock.withLock({ expiry }) else { scheduleRenewal(l, in: 60); return }
+            if now >= e {
                 cutOff("the DHCP lease for \(IPv4Subnet.format(l.address)) ran out")
                 return
             }
-            scheduleRenewal(l, in: 60)
+            let left = (e.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+            scheduleRenewal(l, in: UInt32(min(60, max(1, left))))
             return
         }
         if r.type == .ack, r.lease.address == l.address, let renewed = r.lease.validated() {
@@ -294,5 +326,5 @@ final class BridgedPort: NetAttachment, @unchecked Sendable {
     }
 
     func park() { Self.parked.withLock { $0.append(self) } }
-    private static let parked = NSLockBox<[BridgedPort]>([])
+    private static let parked = NSLockBox<[VmnetPort]>([])
 }

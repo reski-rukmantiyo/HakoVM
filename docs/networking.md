@@ -67,8 +67,13 @@ hako up a2 --net nat:agents                        # a1 and a2 reach each other
 - The holder hands out addresses: no two live VMs on one network get the same
   one. A VM's address goes back to the pool when it stops, or when its process
   dies.
-- VMs on the same NAT network reach each other. VMs on different NAT networks
-  cannot.
+- VMs on the same NAT network reach each other on every port. VMs on
+  different NAT networks cannot.
+- A VM cannot pose as the gateway or another VM. Its frames go through a relay
+  in its hako process that lets out only IPv4 and ARP from its own MAC and
+  address, as for `bridged`. No IPv6.
+- The guest reaches everything the Mac routes to: the internet, the LAN, and a
+  VPN or tailnet the Mac is on. Use `egress` or `internal` when that is too much.
 - The guest reaches any service on the Mac that listens on all interfaces
   (`0.0.0.0`), at the gateway address (the `.1` of the subnet). Services bound
   to `127.0.0.1` stay out of reach.
@@ -122,14 +127,16 @@ hako run --net egress:pypi --image python:3.12-alpine -- pip install requests
 |---|---|
 | `hosts` | Names the guest may reach. `*.example.com` matches every name below `example.com`, not `example.com` itself. |
 | `tlsOnly` | Optional, default `false`. `true` refuses connections that do not start with TLS. |
+| `allowPrivate` | Optional, default `false`. `true` lets a listed name reach private, VPN and CGNAT addresses (10/8, 172.16/12, 192.168/16, 100.64/10). |
 
 How a connection is decided:
 
 1. The guest's DNS server is hako (the gateway, `192.0.2.1`). A name in the
    profile is resolved with the Mac's resolver; any other name gets NXDOMAIN.
 2. Addresses in the answer are dropped if they are loopback, one of the Mac's
-   own addresses, a live vmnet subnet, link-local or multicast. A listed name
-   that resolves to `127.0.0.1` therefore gets nothing.
+   own addresses, a live vmnet subnet, link-local or multicast, or a private,
+   VPN or CGNAT address without `allowPrivate`. A listed name that resolves to
+   `127.0.0.1` or `192.168.1.1` therefore gets nothing.
 3. A TCP connection is allowed only to an address DNS returned for a listed
    name. A connection straight to an IP address is refused.
 4. If the connection starts with a TLS ClientHello, its server name must be one
@@ -154,9 +161,13 @@ What egress does not stop:
   set `"tlsOnly": true` to close that. With TLS, the gateway checks the server
   name, not the encrypted `Host` header, so domain fronting works where the CDN
   allows it. Encrypted ClientHello hides the server name.
-- **LAN addresses.** A listed name that resolves to a LAN address is reached.
+- **Ports.** Any port of an allowed address is reached: with `github.com`
+  listed, `git push` over SSH works too.
 - **Old answers.** An address stays allowed for the VM's life once DNS returned
-  it (up to 4,096 addresses; DNS TTLs are not followed).
+  it (up to 4,096 addresses, 16 names each; DNS TTLs are not followed).
+
+Refusals go to `~/.hako/egress.log` until it passes 10 MB; it then moves to
+`egress.log.1`.
 
 ## bridged:IFACE
 
