@@ -24,7 +24,7 @@ Defaults:
   server allows it (see [MCP](#mcp)).
 - **Claude Code hook**: `none`. `HAKO_NETWORK=1` gives `nat:default`.
 
-`hako ps` and `hako ls` show each sandbox's mode in the NET column.
+`hako ps` shows each sandbox's mode in the NET column.
 
 None of the modes needs root or a guest change. Every control on this page runs
 on the Mac, outside the guest's reach.

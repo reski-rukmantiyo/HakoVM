@@ -57,7 +57,7 @@ named network modes, makes NAT the CLI default, and adds `host-only`,
 - **FR-9.** `--net host-only` gives the VM its own vmnet host-mode network,
   created by the VM's process. Host-only VMs cannot reach each other or the
   internet. Their addresses may differ or repeat.
-- **FR-10.** `hako ps`, `hako ls` and `hako ps --json` show the mode
+- **FR-10.** `hako ps` and `hako ps --json` show the mode
   (`none`, `nat:default`, `host-only`, ...) in place of `network`/`offline`.
 - **FR-11.** `hako gc` removes holders and files of networks whose holder
   process has died.

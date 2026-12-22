@@ -128,6 +128,7 @@ enum Holders {
         var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var mounts: [String]
         var net: String?; var network: Bool?
         var cpus: Int?; var memoryMiB: UInt64?
+        var rootfs: URL { Env.containersDir.appending(path: id).appending(path: "rootfs.ext4") }
     }
 
     static func list() -> [Meta] {
@@ -546,10 +547,12 @@ struct Ps: AsyncParsableCommand {
                 return
             }
             if all.isEmpty { print("no sandboxes running"); return }
+            var rows = [["NAME", "STATUS", "IMAGE", "NET", "CPUS", "MEMORY", "DISK", "RUN DATE", "RUN TIME"]]
             for m in all {
-                let age = Int(Date().timeIntervalSince(m.started))
-                print("\(m.name)\t\(m.image)\t\(m.net ?? "none")\tup \(age)s\t\(m.mounts.joined(separator: " "))")
+                rows.append([m.name, "running", m.image, m.net ?? "none", m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Ls.size) ?? "-",
+                             Ls.disk(m.rootfs).size, Ls.date(m.started), RunTime.text(Date().timeIntervalSince(m.started))])
             }
+            Ls.printTable(rows)
         }
     }
 }

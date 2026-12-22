@@ -175,3 +175,12 @@ public struct TerminalFilter: Sendable {
         }
     }
 }
+
+/// How long a sandbox has been up, in the largest unit that fits, rounded down.
+public enum RunTime {
+    public static func text(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))  // the clock can step back past the start time
+        let (n, unit) = s < 60 ? (s, "second") : s < 3600 ? (s / 60, "minute") : s < 86400 ? (s / 3600, "hour") : (s / 86400, "day")
+        return "\(n) \(unit)\(n == 1 ? "" : "s")"
+    }
+}

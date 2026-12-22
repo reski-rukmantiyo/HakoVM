@@ -266,27 +266,33 @@ struct Ls: AsyncParsableCommand {
 
     func run() async throws {
         try await cli {
-            func disk(_ url: URL) -> (size: String, modified: String) {
-                guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return ("-", "-") }
-                return (Self.size((a[.size] as? UInt64 ?? 0) / 1_048_576), (a[.modificationDate] as? Date).map(Self.date) ?? "-")
-            }
-            var rows = [["NAME", "STATUS", "IMAGE", "NET", "CPUS", "MEMORY", "DISK", "CREATED", "MODIFIED"]]
+            var rows = [["NAME", "STATUS", "IMAGE", "DISK", "CREATED", "MODIFIED"]]
             for m in Holders.list() {
-                let d = disk(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
-                rows.append([m.name, "running", m.image, m.net ?? "none", m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Self.size) ?? "-",
-                             d.size, Self.date(m.started), d.modified])
+                let d = Self.disk(m.rootfs)
+                rows.append([m.name, "running", m.image, d.size, Self.date(m.started), d.modified])
             }
             for name in Env.commitNames() {
                 guard let m = try? Env.commitMeta(name) else { continue }
-                let d = disk(try Env.commitPath(name))
-                rows.append([name, "committed", m.image, "-", "-", "-", d.size, Self.date(m.created), d.modified])
+                let d = Self.disk(try Env.commitPath(name))
+                rows.append([name, "committed", m.image, d.size, Self.date(m.created), d.modified])
             }
-            let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
-            for r in rows {
-                print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
-                    .trimmingCharacters(in: .whitespaces))
-            }
+            Self.printTable(rows)
         }
+    }
+
+    /// Prints rows (the header first) in aligned columns. `hako ps` uses it too.
+    static func printTable(_ rows: [[String]]) {
+        let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+        for r in rows {
+            print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                .trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    /// Size and modification time of a disk file, or `-` when it cannot be read.
+    static func disk(_ url: URL) -> (size: String, modified: String) {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return ("-", "-") }
+        return (size((a[.size] as? UInt64 ?? 0) / 1_048_576), (a[.modificationDate] as? Date).map(date) ?? "-")
     }
 
     static func size(_ mib: UInt64) -> String {

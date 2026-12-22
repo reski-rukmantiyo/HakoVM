@@ -159,7 +159,9 @@ Destroys a sandbox started with `hako up`.
 hako ps [--json]
 ```
 
-Lists sandboxes started with `hako up`, with their network mode.
+Lists sandboxes started with `hako up` in a table, with status, image, network
+mode, CPUs, memory, disk, start time (`RUN DATE`) and time since then
+(`RUN TIME`, in seconds, minutes, hours or days). `--json` also lists the mounts.
 
 ## hako ls
 
@@ -168,7 +170,8 @@ hako ls
 ```
 
 Lists running sandboxes and saved commits in one table, with status, image,
-network, CPUs, memory, disk, and creation and modification times.
+disk, and creation and modification times. `hako ps` shows a sandbox's network,
+CPUs and memory.
 
 ## hako pull
 

@@ -502,3 +502,13 @@ import Testing
         #expect(throws: HakoError.self) { try ToolArgs(["comand": "x"]).rejectUnknown(allowed: ["command"]) }
     }
 }
+
+@Suite struct RunTimeTests {
+    @Test func usesTheLargestUnitThatFits() {
+        let cases: [(TimeInterval, String)] = [
+            (-5, "0 seconds"), (1, "1 second"), (59.9, "59 seconds"), (60, "1 minute"), (3599, "59 minutes"),
+            (3600, "1 hour"), (86399, "23 hours"), (86400, "1 day"), (694395, "8 days"),
+        ]
+        for (seconds, text) in cases { #expect(RunTime.text(seconds) == text) }
+    }
+}
