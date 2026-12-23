@@ -15,12 +15,21 @@ Sources/HakoCore/         # Foundation only, unit-tested, no VM needed
   Guard.swift             # ShareGuard (snapshot/restore protected paths), ShareSweep (outward links, nested git dirs)
   ShareRegistry.swift     # which sandboxes (any process) use which writable share; clean-up when the last one leaves
   ToolArgs.swift          # typed, range-checked access to MCP tool arguments
+  Net.swift               # NetMode (--net), NetAllowList (MCP), IPv4Subnet, AddressPool
+  Packet.swift            # Ethernet/ARP/IPv4/UDP/TCP parse + build, checksums
+  Switch.swift            # SwitchTable: the internal switch's frame filter
+  Egress.swift            # EgressProfile, address policy, DNS, TLS SNI, TCPFlow
+  Bridge.swift            # IPv4Host (--ip), BridgeFilter, DHCP client messages
 Sources/hako/
   Hako.swift              # ArgumentParser CLI: setup, run, pull, ls, commit, bench, gc, info; CommonOptions; HostTerminal
   Session.swift           # actor Session: boot once, exec many, snapshot, stop (+ share clean-up)
   Sandbox.swift           # Sandbox.run = Session start → exec → stop; RunResult
   Holder.swift            # persistent sandboxes without a daemon: up, _hold, exec, down, ps (Unix socket per sandbox)
   Watcher.swift           # _watch-shares: finishes the share clean-up after a hako process dies
+  Net.swift               # named networks: _net-hold holder, NetLease, `hako network`
+  NetPlane.swift          # FileHandleNIC, SCM_RIGHTS passing, SwitchPlane (internal switch)
+  Egress.swift            # EgressGateway: per-VM DNS + TCP gateway for egress:PROFILE
+  Bridge.swift            # BridgedPort: vmnet bridged relay, host-side DHCP, outbound filter
   Mcp.swift               # MCP stdio server (hand-rolled JSON-RPC): hako_run, hako_commits, sandbox_*; McpPolicy
   Env.swift               # paths (HAKO_HOME), ContainerManager factory, image store, commits
   IO.swift                # writers, stdin streams, Once
@@ -59,8 +68,27 @@ vsock gRPC) → Virtualization.framework. Guest init is Apple's prebuilt
   directories the guest made deeper in a share by `isSafeInNewRepository`. The
   parser returns nil on anything it is not sure git reads the same way, and nil
   means "restore". Never loosen it without a parser-differential test.
-- Networking is off by default. `--network` builds a `VmnetNetwork`; the guest
-  then reaches the internet and host services bound to all interfaces.
+- `--net` (`NetMode` in HakoCore) defaults to `nat:default` in the CLI and to
+  `none` in `SandboxSpec`, MCP and the hook. `nat:NAME` joins a vmnet network
+  held by a `_net-hold` process (`Net.swift`); the VM process rebuilds it from
+  the serialization bytes, holds its address while its socket stays open, and
+  relays the guest's frames through `BridgeFilter` (`VmnetPort`, Bridge.swift):
+  shared NAT networks are not trusted L2, a guest would otherwise ARP-spoof the gateway.
+  A dead holder takes its network down. `host-only` is a per-process
+  `VmnetNetwork(mode: .VMNET_HOST_MODE)`. MCP never grants `host-only` or
+  `bridged`. NAT and host-only guests reach host services bound to all interfaces.
+- `internal:NAME` and `egress:PROFILE` use a `FileHandleNIC` (a datagram socket
+  pair per VM), put in the container config directly, not through
+  `ContainerManager`'s network. The internal switch (`SwitchPlane`, decisions
+  in `SwitchTable`) runs in the `_net-hold --mode internal` holder, which passes
+  the VM its end over `SCM_RIGHTS`. The egress gateway (`EgressGateway`) runs in
+  the VM's own process; its parsers and rules (`Packet.swift`, `Egress.swift`:
+  DNS, SNI, `TCPFlow`, `EgressAddressPolicy`) live in HakoCore with tests.
+  Every guest frame is hostile input.
+- `bridged:IFACE` needs no root: vmnet grants `VMNET_BRIDGED_MODE` to the
+  entitled VM process. `BridgedPort` (Bridge.swift) relays vmnet <-> the
+  guest's `FileHandleNIC`, does DHCP on the host before boot (`DHCP` in HakoCore),
+  and lets out only the vmnet MAC and leased address (`BridgeFilter`).
 - VM size goes through `VMResources` in `mgr.create(..., vm:)`. Base images
   are flattened once by `SnapshotManager` (cross-process locked) under
   `~/.hako/snapshots/<MiB>/` and cloned per run; `--commit` clones the run's

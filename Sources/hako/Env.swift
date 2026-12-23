@@ -47,19 +47,18 @@ enum Env {
     static func imageStore() throws -> ImageStore { try ImageStore(path: store) }
 
     /// Builds a ContainerManager. The guest has no network device unless `network` is set.
-    static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Bool = false, kernelOverride: String? = nil) async throws -> ContainerManager {
+    static func manager(logger: Logger, extraKernelArgs: [String] = [], network: Network? = nil, kernelOverride: String? = nil) async throws -> ContainerManager {
         let kpath = kernelOverride.map { URL(fileURLWithPath: $0) } ?? kernelPath
         guard FileManager.default.fileExists(atPath: kpath.path) else {
             throw HakoError("no kernel at \(kpath.path). Run `hako setup` first.")
         }
         var kernel = Kernel(path: kpath, platform: .linuxArm)
         kernel.commandLine.kernelArgs.append(contentsOf: extraKernelArgs)
-        let net: Network? = network ? try VmnetNetwork() : nil
         return try await ContainerManager(
             kernel: kernel,
             initfsReference: initImage,
             imageStore: try imageStore(),
-            network: net,
+            network: network,
             logger: logger
         )
     }

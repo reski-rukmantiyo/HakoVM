@@ -1,6 +1,7 @@
 # SRS: more columns in `hako ls`
 
-Status: accepted. Scope: the `hako ls` table only.
+Status: partly superseded. `CPUS` and `MEMORY` (FR-1 to FR-3) have since moved,
+with `NET`, from `hako ls` to the `hako ps` table. Scope: the `hako ls` table only.
 
 ## 1. Purpose
 

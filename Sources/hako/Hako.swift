@@ -13,7 +13,7 @@ struct Hako: AsyncParsableCommand {
         commandName: "hako",
         abstract: "microVM runtime for AI workloads on macOS",
         version: Env.version,
-        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, WatchShares.self]
+        subcommands: [Setup.self, Run.self, Up.self, Exec.self, Down.self, Ps.self, Ls.self, Pull.self, Commit.self, NetworkCommand.self, Mcp.self, Bench.self, Gc.self, Info.self, Hold.self, NetHold.self, WatchShares.self]
     )
 }
 
@@ -41,7 +41,10 @@ struct CommonOptions: ParsableArguments {
     @Option(name: .long, help: "Share a host directory: host:guest, or host:guest:ro for read-only. Repeatable.") var mount: [String] = []
     @Flag(name: .long) var verbose = false
     @Option(name: .long, help: "Extra kernel args, repeatable") var kernelArg: [String] = []
-    @Flag(name: .long, help: "Give the guest a NAT network interface (off by default)") var network = false
+    @Option(name: .long, help: "Guest network: none, nat[:NAME], host-only, internal:NAME, egress:PROFILE, bridged:IFACE. Default nat:default, which reaches the internet and Mac services listening on all interfaces.") var net: String?
+    @Option(name: .long, help: "With --net bridged: a static address, e.g. 192.168.1.50/24, instead of DHCP. Needs --gateway.") var ip: String?
+    @Option(name: .long, help: "With --ip: the LAN's router, also used as the DNS server") var gateway: String?
+    @Flag(name: .long, help: "Same as --net nat:default (kept for older scripts)") var network = false
     @Option(name: .long, help: "Boot from a committed rootfs instead of --image") var from: String?
     @Option(name: .long, help: "Kernel path (default ~/.hako/kernel/vmlinux-arm64)") var kernel: String?
     @Flag(name: .long, help: "Lean guest: less VM memory overhead, minimal mounts, no masked paths") var lean = false
@@ -55,7 +58,10 @@ struct CommonOptions: ParsableArguments {
         s.image = image; s.from = from
         s.cpus = cpus; s.memoryMiB = memory; s.fsSizeMiB = fsSize
         s.mounts = try mount.map { try MountSpec.parse($0) }
-        s.network = network; s.lean = lean
+        if network && net != nil { throw HakoError("--network and --net cannot be combined; --network means --net nat:default") }
+        s.net = try NetMode.parse(net ?? "nat")
+        s.ip = ip; s.gateway = gateway
+        s.lean = lean
         s.kernelArgs = kernelArg; s.kernel = kernel; s.verbose = verbose
         s.protect = !noProtect; s.extraProtected = protect
         s.privileged = privileged; s.systemd = systemd
@@ -260,27 +266,33 @@ struct Ls: AsyncParsableCommand {
 
     func run() async throws {
         try await cli {
-            func disk(_ url: URL) -> (size: String, modified: String) {
-                guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return ("-", "-") }
-                return (Self.size((a[.size] as? UInt64 ?? 0) / 1_048_576), (a[.modificationDate] as? Date).map(Self.date) ?? "-")
-            }
-            var rows = [["NAME", "STATUS", "IMAGE", "CPUS", "MEMORY", "DISK", "CREATED", "MODIFIED"]]
+            var rows = [["NAME", "STATUS", "IMAGE", "DISK", "CREATED", "MODIFIED"]]
             for m in Holders.list() {
-                let d = disk(Env.containersDir.appending(path: m.id).appending(path: "rootfs.ext4"))
-                rows.append([m.name, "running", m.image, m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Self.size) ?? "-",
-                             d.size, Self.date(m.started), d.modified])
+                let d = Self.disk(m.rootfs)
+                rows.append([m.name, "running", m.image, d.size, Self.date(m.started), d.modified])
             }
             for name in Env.commitNames() {
                 guard let m = try? Env.commitMeta(name) else { continue }
-                let d = disk(try Env.commitPath(name))
-                rows.append([name, "committed", m.image, "-", "-", d.size, Self.date(m.created), d.modified])
+                let d = Self.disk(try Env.commitPath(name))
+                rows.append([name, "committed", m.image, d.size, Self.date(m.created), d.modified])
             }
-            let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
-            for r in rows {
-                print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
-                    .trimmingCharacters(in: .whitespaces))
-            }
+            Self.printTable(rows)
         }
+    }
+
+    /// Prints rows (the header first) in aligned columns. `hako ps` uses it too.
+    static func printTable(_ rows: [[String]]) {
+        let widths = rows[0].indices.map { i in rows.map { $0[i].count }.max() ?? 0 }
+        for r in rows {
+            print(zip(r, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+                .trimmingCharacters(in: .whitespaces))
+        }
+    }
+
+    /// Size and modification time of a disk file, or `-` when it cannot be read.
+    static func disk(_ url: URL) -> (size: String, modified: String) {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return ("-", "-") }
+        return (size((a[.size] as? UInt64 ?? 0) / 1_048_576), (a[.modificationDate] as? Date).map(date) ?? "-")
     }
 
     static func size(_ mib: UInt64) -> String {
@@ -397,7 +409,7 @@ struct Gc: AsyncParsableCommand {
             Env.reapStaleRuns()
             let left = ShareRegistry.reap(dir: Env.sharesDir.path, quarantine: Env.quarantineDir.path, keepNotices: false)
             for line in left.leftOver { print(line) }
-            var removed: [String] = []
+            var removed = Networks.list().reaped.map { "network \($0), whose holder had died" }
             func drop(_ url: URL) { if (try? fm.removeItem(at: url)) != nil { removed.append(url.path) } }
             for name in (try? fm.contentsOfDirectory(atPath: Env.commitsDir.path)) ?? [] where name.hasPrefix(".") && name.hasSuffix(".tmp") {
                 drop(Env.commitsDir.appending(path: name))

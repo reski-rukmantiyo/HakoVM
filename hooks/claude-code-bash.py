@@ -18,8 +18,9 @@ Environment (set in the shell that starts Claude Code, or in settings "env"):
   HAKO_FROM       boot this commit instead of an image (see `hako run --commit`)
   HAKO_WORKSPACE  rw | ro | none           default rw. ro: the guest cannot change project files.
                                            none: no project files in the guest at all.
-  HAKO_NETWORK    1 gives the guest a NAT interface. It can then reach the internet and
-                  any service on this Mac that listens on all interfaces.  default: off
+  HAKO_NETWORK    1 gives the guest a NAT interface (--net nat:default). It can then reach
+                  the internet and any service on this Mac that listens on all interfaces.
+                  default: off (--net none, although the hako CLI itself defaults to nat)
   HAKO_APPROVE    allow | ask              default allow: sandboxed commands run without a prompt.
                                            ask: Claude Code still asks before each one.
   HAKO_SESSION    1 keeps one VM per Claude Code session, so installed packages and
@@ -111,8 +112,7 @@ def main():
                                "commands with no shared files. The command was not run.")
             spec += ["--mount", f"{d}:{d}" + (":ro" if workspace == "ro" else "")]
         guest_cwd = cwd
-    if env.get("HAKO_NETWORK") == "1":
-        spec.append("--network")
+    spec += ["--network"] if env.get("HAKO_NETWORK") == "1" else ["--net", "none"]
     for m in filter(None, (m.strip() for m in env.get("HAKO_MOUNT", "").split(","))):
         spec += ["--mount", m]
     for rel in filter(None, (r.strip() for r in env.get("HAKO_PROTECT", "").split(","))):

@@ -12,7 +12,8 @@ struct Mcp: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Serve HakoVM as an MCP tool server on stdio")
     @Option(name: .long, help: "Default image") var image: String = Env.defaultImage
     @Option(name: .long, help: "Share a host directory with every sandbox: host:guest[:ro]. Repeatable.") var mount: [String] = []
-    @Flag(name: .long, help: "Allow tools to request a network interface for the guest") var allowNetwork = false
+    @Option(name: .long, help: "Network modes tools may ask for, comma-separated: nat (= nat:default), nat:NAME, internal (any internal network), internal:NAME, egress (any egress profile), egress:PROFILE. A call asking for plain nat gets the first NAT network listed. Without it, every guest is offline.") var allowNet: [String] = []
+    @Flag(name: .long, help: "Same as --allow-net nat") var allowNetwork = false
     @Flag(name: .long, help: "Allow tools to name images that are not cached. The host then contacts the registry in the image name.") var allowPull = false
     @Option(name: .long, help: "Allow tools to share directories under this host path. Repeatable.") var allowMountUnder: [String] = []
     @Flag(name: .long, help: "Allow tools to share any host directory except your home directory and its parents") var allowMounts = false
@@ -29,9 +30,10 @@ struct Mcp: AsyncParsableCommand {
     func run() async throws {
         try await cli {
             signal(SIGPIPE, SIG_IGN)
+            let allowedNet = try NetAllowList(allowNet + (allowNetwork ? ["nat"] : []))
             let policy = McpPolicy(
                 defaultImage: image, defaultMounts: try mount.map { try MountSpec.parse($0) },
-                allowNetwork: allowNetwork, allowPull: allowPull, mountRoots: allowMountUnder.map { HostPath.resolved(MountSpecPath.expand($0)) },
+                allowNet: allowedNet, allowPull: allowPull, mountRoots: allowMountUnder.map { HostPath.resolved(MountSpecPath.expand($0)) },
                 allowAnyMount: allowMounts, allowCommitOverwrite: allowCommitOverwrite,
                 maxMemory: max(64, maxMemory), maxCpus: max(1, min(maxCpus, SandboxSpec.cpuRange.upperBound)), maxTimeout: max(1, maxTimeout),
                 maxOutput: max(1024, maxOutput), maxSandboxes: max(0, maxSandboxes), maxConcurrent: max(1, maxConcurrent),
@@ -55,7 +57,7 @@ enum MountSpecPath {
 struct McpPolicy: Sendable {
     var defaultImage: String
     var defaultMounts: [MountSpec]
-    var allowNetwork: Bool
+    var allowNet: NetAllowList
     var allowPull: Bool
     var mountRoots: [String]
     var allowAnyMount: Bool
@@ -269,10 +271,7 @@ actor McpServer {
         s.lean = true
         s.protect = policy.protect
         s.allowPull = policy.allowPull
-        if try a.bool("network") ?? false {
-            guard policy.allowNetwork else { throw HakoError("network requested but the server was started without --allow-network") }
-            s.network = true
-        }
+        s.net = try policy.allowNet.resolve(net: try a.string("net"), legacy: try a.bool("network"))
         var mounts = policy.defaultMounts
         var chosen: [String] = []
         for text in try a.strings("mounts", max: 16) {
@@ -313,7 +312,7 @@ actor McpServer {
     }
 
     private func toolRun(_ a: ToolArgs) async throws -> [String: Any] {
-        try a.rejectUnknown(allowed: ["command", "image", "from", "commit", "cwd", "env", "mounts", "network", "timeout", "memory", "cpus", "stdin"])
+        try a.rejectUnknown(allowed: ["command", "image", "from", "commit", "cwd", "env", "mounts", "net", "network", "timeout", "memory", "cpus", "stdin"])
         let command = try a.requiredString("command")
         let spec = try spec(from: a)
         let commit = try a.string("commit")
@@ -330,7 +329,7 @@ actor McpServer {
     }
 
     private func toolStart(_ a: ToolArgs) async throws -> [String: Any] {
-        try a.rejectUnknown(allowed: ["image", "from", "mounts", "network", "memory", "cpus"])
+        try a.rejectUnknown(allowed: ["image", "from", "mounts", "net", "network", "memory", "cpus"])
         // Starts in flight count against the limit, or parallel calls would all pass the check.
         guard sessions.count + startsInFlight < policy.maxSandboxes else {
             throw HakoError("\(sessions.count + startsInFlight) sandboxes are running or starting, which is the limit; stop one with sandbox_stop first")
@@ -345,8 +344,8 @@ actor McpServer {
         }
         sessions[s.id] = s
         var info: [String: Any] = ["sandbox_id": s.id, "bootMs": s.bootMs, "image": s.imageRef, "cwd": defaultCwd(spec),
-                                   "network": spec.network, "mounts": spec.mounts.map(\.cliText)]
-        let notes = await s.notes
+                                   "net": spec.net.description, "mounts": spec.mounts.map(\.cliText)]
+        let notes = s.notes
         if !notes.isEmpty { info["notes"] = notes }
         return McpTools.text("sandbox \(s.id) is running (\(s.imageRef), booted in \(s.bootMs) ms). It stops after \(policy.idleTimeout) s without use."
                              + notes.map { "\n" + $0 }.joined(), structured: info)
@@ -450,7 +449,7 @@ actor McpServer {
     private func toolList() async -> [String: Any] {
         var rows: [[String: Any]] = []
         for (id, s) in sessions.sorted(by: { $0.key < $1.key }) {
-            rows.append(["sandbox_id": id, "image": s.imageRef, "network": s.spec.network,
+            rows.append(["sandbox_id": id, "image": s.imageRef, "net": s.spec.net.description,
                          "ageSeconds": Int(Date().timeIntervalSince(s.started)), "busy": await s.running > 0])
         }
         let text = rows.isEmpty ? "(no sandboxes)" : rows.map { "\($0["sandbox_id"]!)  \($0["image"]!)  age \($0["ageSeconds"]!)s" }.joined(separator: "\n")
@@ -513,12 +512,15 @@ enum McpTools {
     ] }
 
     static func definitions(_ p: McpPolicy) -> [[String: Any]] {
-        let net = p.allowNetwork ? "Set network=true when the command needs the internet." : "The guest has no network."
+        let allowed = p.allowNet.allowed
+        let net = p.allowNet.kinds.contains(.nat) ? "The guest is offline unless you set net, e.g. net=\"nat\" when the command needs the internet."
+            : p.allowNet.isEmpty ? "The guest has no network." : "The guest is offline unless you set net (\(allowed.joined(separator: ", ")))."
         let vm: [String: Any] = [
             "image": ["type": "string", "description": "OCI image, e.g. python:3.12-alpine. Default \(p.defaultImage)." + (p.allowPull ? "" : " Only images already cached on this Mac.")],
             "from": ["type": "string", "description": "Boot a copy of a named commit instead of an image"],
             "mounts": ["type": "array", "items": ["type": "string"], "description": "Extra host:guest[:ro] directory shares. Refused unless the server allows the host path."],
-            "network": ["type": "boolean", "description": "Give the VM a NAT interface. Refused unless the server allows it."],
+            "net": ["type": "string", "description": "Network mode: none (default), or one the server allows: \(allowed.isEmpty ? "none" : allowed.joined(separator: ", ")). nat means \(p.allowNet.natNetworks.first.map { "nat:\($0)" } ?? "nat:default")."],
+            "network": ["type": "boolean", "description": "Deprecated: true means net=\"nat\"."],
             "memory": ["type": "integer", "description": "MiB", "default": 1024, "minimum": 64, "maximum": p.maxMemory],
             "cpus": ["type": "integer", "default": 2, "minimum": 1, "maximum": p.maxCpus],
         ]
@@ -535,7 +537,7 @@ enum McpTools {
             var t: [String: Any] = [
                 "name": name, "title": title, "description": description,
                 "inputSchema": ["type": "object", "properties": props, "required": required, "additionalProperties": false] as [String: Any],
-                "annotations": ["readOnlyHint": readOnly, "destructiveHint": destructive, "openWorldHint": p.allowNetwork || p.allowPull],
+                "annotations": ["readOnlyHint": readOnly, "destructiveHint": destructive, "openWorldHint": !p.allowNet.isEmpty || p.allowPull],
             ]
             if let output { t["outputSchema"] = output }
             return t

@@ -83,6 +83,35 @@ gantt
     stop VM, clean share :285, 300
 ```
 
+## Network modes
+
+Boot is the same in every mode: p50 255–320 ms for `none`, `nat`,
+`internal`, `egress` and `bridged` (`hako bench`, 3 runs each). `bridged`
+with DHCP spends about 0.8 s on the DHCP exchange before boot (total
+1.12–1.14 s on a home router); `--ip` skips it. `nat` stops in about
+35 ms against 8 ms for the others: the VM process gives its address back to
+the network's holder.
+
+Throughput between two VMs, 200 MB over `nc` (3 runs, receiver byte count
+checked):
+
+| Network | Throughput |
+|---|---|
+| `nat` (vmnet, through hako's filtering relay) | 235–250 MB/s |
+| `internal` (hako's switch, one thread per port) | 430–740 MB/s |
+
+`nat` ran at 1.1–1.3 GB/s before every NAT frame went through the relay that
+stops ARP and address spoofing (400 MB, 3 runs, 1.67–1.80 s each). The limit is
+the relay: each frame of about 1,500 bytes is copied and passed by one system
+call in the sender's hako process and again in the receiver's. Internet
+traffic is limited by the link, not the relay: a 50 MB download took 4.6 s
+(10.9 MB/s), as before.
+
+Through `egress`, a 50 MB HTTPS download ran at 10.5 MB/s against 10.4 MB/s
+through `nat`, three runs each. Both were limited by the test machine's
+internet link, so the gateway's own ceiling is higher than that and not
+measured yet.
+
 ## Running many at once
 
 Each VM is its own process tree and its own clone of the disk, so runs do not

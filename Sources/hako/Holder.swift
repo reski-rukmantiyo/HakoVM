@@ -38,15 +38,23 @@ enum Holders {
     }
 
     static func connect(_ name: String) throws -> Int32 {
-        let path = try socketPath(name)
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw HakoError("socket: \(String(cString: strerror(errno)))") }
-        var addr = sockaddr(path)
-        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard rc == 0 else {
-            close(fd)
+        guard let fd = try connect(path: socketPath(name)) else {
             throw HakoError("no running sandbox named \(name). Start it with `hako up \(name)`; list with `hako ps`.")
         }
+        return fd
+    }
+
+    /// A connected stream socket, or nil when nothing listens at `path`.
+    static func connect(path: String) throws -> Int32? {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw HakoError("socket: \(String(cString: strerror(errno)))") }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // A peer that dies mid-request is an error to report, not a signal that kills hako.
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr(path)
+        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard rc == 0 else { close(fd); return nil }
         return fd
     }
 
@@ -65,12 +73,49 @@ enum Holders {
         return fd
     }
 
+    /// Starts `args` in its own session, so it outlives this command and the terminal,
+    /// with stderr to `log`. Returns the one JSON line it prints on stdout when ready.
+    static func spawnDetached(_ args: [String], log: String, what: String) throws -> [String: Any] {
+        var pipeFds: [Int32] = [0, 0]
+        guard pipe(&pipeFds) == 0 else { throw HakoError("pipe: \(String(cString: strerror(errno)))") }
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, pipeFds[1], 1)
+        posix_spawn_file_actions_addopen(&actions, 2, log, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addclose(&actions, pipeFds[0])
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        // Nothing else is inherited: a long-lived holder must not keep another VM's
+        // network lease or a caller's pipe open.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, args[0], &actions, &attr, &argv, environ)
+        posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attr)
+        close(pipeFds[1])
+        guard rc == 0 else { close(pipeFds[0]); throw HakoError("could not start \(what): \(String(cString: strerror(rc)))") }
+        var line = Data()
+        var b: UInt8 = 0
+        while read(pipeFds[0], &b, 1) == 1, b != 0x0A { line.append(b) }
+        close(pipeFds[0])
+        guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            let text = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+            throw HakoError("\(what) did not start. \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        return o
+    }
+
     /// Held (flock, exclusive) by a holder for its whole life: only one holder per name.
     static func holdPath(_ name: String) -> String { Env.runDir.appending(path: "\(name).hold").path }
 
     /// Whether a holder holds `name` now; nil when no holder of this version ever ran under it.
-    static func holderRunning(_ name: String) -> Bool? {
-        let fd = open(holdPath(name), O_RDONLY | O_CLOEXEC)
+    static func holderRunning(_ name: String) -> Bool? { lockHeld(holdPath(name)) }
+
+    /// Whether some process holds the flock on `path`; nil when the file does not exist.
+    static func lockHeld(_ path: String) -> Bool? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         if flock(fd, LOCK_SH | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
@@ -78,9 +123,12 @@ enum Holders {
     }
 
     /// `cpus` and `memoryMiB` are optional: a holder started by an older hako wrote neither.
+    /// An older holder wrote `network` (a Bool) in place of `net`; `list` turns it into `net`.
     struct Meta: Codable {
-        var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var network: Bool; var mounts: [String]
+        var name: String; var pid: Int32; var id: String; var image: String; var started: Date; var mounts: [String]
+        var net: String?; var network: Bool?
         var cpus: Int?; var memoryMiB: UInt64?
+        var rootfs: URL { Env.containersDir.appending(path: id).appending(path: "rootfs.ext4") }
     }
 
     static func list() -> [Meta] {
@@ -88,7 +136,9 @@ enum Holders {
         var out: [Meta] = []
         for f in (try? FileManager.default.contentsOfDirectory(atPath: Env.runDir.path)) ?? [] where f.hasSuffix(".json") {
             let path = Env.runDir.appending(path: f)
-            guard let d = try? Data(contentsOf: path), let m = try? dec.decode(Meta.self, from: d) else { continue }
+            guard let d = try? Data(contentsOf: path), var m = try? dec.decode(Meta.self, from: d) else { continue }
+            if m.net == nil { m.net = m.network == true ? NetMode.nat(NetMode.defaultNatName).description : NetMode.none.description }
+            m.network = nil
             let running = holderRunning(m.name)
             let pidGone = kill(m.pid, 0) != 0 && errno == ESRCH
             if running == true {
@@ -159,37 +209,9 @@ struct Up: AsyncParsableCommand {
             try spec.validate()
             let specJSON = String(decoding: try JSONEncoder().encode(spec), as: UTF8.self)
 
-            // Start the holder in its own session so it outlives this command and the terminal.
-            var pipeFds: [Int32] = [0, 0]
-            guard pipe(&pipeFds) == 0 else { throw HakoError("pipe: \(String(cString: strerror(errno)))") }
-            var actions: posix_spawn_file_actions_t? = nil
-            posix_spawn_file_actions_init(&actions)
-            posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-            posix_spawn_file_actions_adddup2(&actions, pipeFds[1], 1)
-            posix_spawn_file_actions_addopen(&actions, 2, Holders.logPath(name), O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-            posix_spawn_file_actions_addclose(&actions, pipeFds[0])
-            var attr: posix_spawnattr_t? = nil
-            posix_spawnattr_init(&attr)
-            posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
             let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-            let args = [exe, "_hold", name, "--spec", specJSON, "--idle-timeout", String(idleTimeout)]
-            var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) } + [nil]
-            defer { argv.forEach { free($0) } }
-            var pid: pid_t = 0
-            let rc = posix_spawn(&pid, exe, &actions, &attr, &argv, environ)
-            posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attr)
-            close(pipeFds[1])
-            guard rc == 0 else { throw HakoError("could not start the sandbox process: \(String(cString: strerror(rc)))") }
-
-            // The holder prints one line when the VM is up, or an error.
-            var line = Data()
-            var b: UInt8 = 0
-            while read(pipeFds[0], &b, 1) == 1, b != 0x0A { line.append(b) }
-            close(pipeFds[0])
-            guard let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
-                let log = (try? String(contentsOfFile: Holders.logPath(name), encoding: .utf8)) ?? ""
-                throw HakoError("the sandbox did not start. \(log.trimmingCharacters(in: .whitespacesAndNewlines))")
-            }
+            let o = try Holders.spawnDetached([exe, "_hold", name, "--spec", specJSON, "--idle-timeout", String(idleTimeout)],
+                                              log: Holders.logPath(name), what: "the sandbox")
             if let e = o["error"] as? String { throw HakoError(e) }
             for n in (o["notes"] as? [String]) ?? [] { warn(n) }
             if ensure { return }
@@ -226,11 +248,11 @@ struct Hold: AsyncParsableCommand {
         do {
             let spec = try JSONDecoder().decode(SandboxSpec.self, from: Data(self.spec.utf8))
             let path = try Holders.socketPath(name)
-            session = try await Session.start(spec, idPrefix: "sb")
+            session = try await Session.start(spec, idPrefix: "sb", name: name)
             started = session
             listener = try Holders.listen(path)
             let meta = Holders.Meta(name: name, pid: getpid(), id: session.id, image: session.imageRef, started: Date(),
-                                    network: spec.network, mounts: spec.mounts.map(\.cliText), cpus: spec.cpus, memoryMiB: spec.memoryMiB)
+                                    mounts: spec.mounts.map(\.cliText), net: spec.net.description, cpus: spec.cpus, memoryMiB: spec.memoryMiB)
             let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
             try enc.encode(meta).write(to: URL(fileURLWithPath: Holders.metaPath(name)), options: .atomic)
         } catch {
@@ -525,10 +547,12 @@ struct Ps: AsyncParsableCommand {
                 return
             }
             if all.isEmpty { print("no sandboxes running"); return }
+            var rows = [["NAME", "STATUS", "IMAGE", "NET", "CPUS", "MEMORY", "DISK", "RUN DATE", "RUN TIME"]]
             for m in all {
-                let age = Int(Date().timeIntervalSince(m.started))
-                print("\(m.name)\t\(m.image)\t\(m.network ? "network" : "offline")\tup \(age)s\t\(m.mounts.joined(separator: " "))")
+                rows.append([m.name, "running", m.image, m.net ?? "none", m.cpus.map(String.init) ?? "-", m.memoryMiB.map(Ls.size) ?? "-",
+                             Ls.disk(m.rootfs).size, Ls.date(m.started), RunTime.text(Date().timeIntervalSince(m.started))])
             }
+            Ls.printTable(rows)
         }
     }
 }

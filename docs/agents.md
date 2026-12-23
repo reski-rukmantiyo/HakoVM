@@ -33,7 +33,7 @@ claude mcp add hako -- hako mcp --image python:3.12-alpine --mount "$PWD:/work"
 
 | Tool | What it does |
 |---|---|
-| `hako_run` | One command in a fresh VM. Arguments: `command`, optional `image`, `from`, `commit`, `cwd`, `env`, `stdin`, `timeout`, `memory`, `cpus`, `network`, `mounts`. |
+| `hako_run` | One command in a fresh VM. Arguments: `command`, optional `image`, `from`, `commit`, `cwd`, `env`, `stdin`, `timeout`, `memory`, `cpus`, `net`, `mounts`. |
 | `hako_commits` | Names usable as `from`. |
 | `sandbox_start` | Boot a VM that stays up; returns a `sandbox_id`. |
 | `sandbox_exec` | One command in a running sandbox. |
@@ -52,7 +52,7 @@ task needs:
 
 | Flag | Default without it |
 |---|---|
-| `--allow-network` | `network: true` is refused |
+| `--allow-net nat` (comma-separated: `nat` = `nat:default`, `nat:NAME`, `internal`, `internal:NAME`, `egress`, `egress:PROFILE`; `--allow-network` = `nat`). `--allow-net egress:pypi` lets tools reach only the names in `~/.hako/egress/pypi.json`. A call asking for plain `nat` gets the first NAT network listed, so `--allow-net nat:agents` keeps model VMs off the network your CLI VMs share | every guest is offline; a `net` other than `none` is refused. `host-only` and `bridged` are refused whatever the flags |
 | `--allow-pull` | only images already in the local store (`hako pull` them yourself) |
 | `--allow-mount-under DIR` (or `--allow-mounts` for any path) | `mounts` beyond the server's own `--mount` list are refused; the home directory and `/` always are |
 | `--allow-commit-overwrite` | a `commit` name that already exists is refused |
@@ -183,8 +183,9 @@ hako down job1
 
 ## Patterns that work well
 
-- **Install once, run many.** `--network --commit deps` in a setup step, then
-  `--from deps` for every task. Offline by default is a feature.
+- **Install once, run many.** `--commit deps` in a setup step (the CLI is
+  online by default), then `--net none --from deps` for every task. MCP and the
+  hook are offline by default, which is a feature.
 - **Share the workspace at the same path.** Agents reason about absolute
   paths. `--mount "$PWD:$PWD" --cwd "$PWD"` makes the guest look like the host.
 - **Share read-only when the task only reads.** Tests, linters, analysis.

@@ -6,6 +6,7 @@ import Darwin
 import Foundation
 import HakoCore
 import Logging
+import vmnet
 
 /// Everything that defines one sandbox VM.
 struct SandboxSpec: Sendable, Codable {
@@ -20,7 +21,9 @@ struct SandboxSpec: Sendable, Codable {
     /// larger value grows the clone on the host before boot.
     var fsSizeMiB: UInt64? = nil
     var mounts: [MountSpec] = []
-    var network = false
+    /// What the guest's network interface is connected to. The CLI defaults to
+    /// `nat:default`; the spec itself, and so MCP, to `none`.
+    var net: NetMode = .none
     var lean = false
     var kernelArgs: [String] = []
     var kernel: String? = nil
@@ -35,6 +38,9 @@ struct SandboxSpec: Sendable, Codable {
     var privileged = false
     /// Boot /sbin/init (systemd) as the guest's main process. Implies `privileged`.
     var systemd = false
+    /// With `net: bridged`: a static address and gateway instead of DHCP.
+    var ip: String? = nil
+    var gateway: String? = nil
 
     var allCapabilities: Bool { privileged || systemd }
 
@@ -52,6 +58,13 @@ struct SandboxSpec: Sendable, Codable {
         }
         for m in mounts { try m.validateOnDisk() }
         if let from { try CommitName.validate(from) }
+        if ip != nil || gateway != nil {
+            guard case .bridged = net else { throw HakoError("--ip and --gateway are for --net bridged:IFACE") }
+            guard let ip, let gateway else { throw HakoError("--ip and --gateway go together") }
+            let host = try IPv4Host.parse(ip)
+            guard let gw = IPv4Subnet.address(gateway) else { throw HakoError("invalid --gateway '\(gateway)'") }
+            try host.checkGateway(gw)
+        }
         if systemd && lean { throw HakoError("--systemd cannot be combined with --lean: systemd needs /sys and cgroups, which a lean guest does not mount") }
     }
 }
@@ -109,6 +122,8 @@ actor Session {
     private let vm: (any VirtualMachineInstance)?
     /// Whether this session registered writable shares with `ShareRegistry`.
     private let joinedShares: Bool
+    /// The VM's place on a named network, or its egress gateway: released once the VM has stopped.
+    private let lease: NetAttachment?
     private var seq = 0
     private var stopped = false
     /// Set when the VM had to be stopped at the hypervisor because the guest stopped answering.
@@ -117,19 +132,55 @@ actor Session {
     private(set) var running = 0
 
     private init(id: String, spec: SandboxSpec, bootMs: Int, imageRef: String, sizeInBytes: UInt64, mgr: ContainerManager,
-                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, notes: [String]) {
+                 container: LinuxContainer, runfs: URL, vm: (any VirtualMachineInstance)?, joinedShares: Bool, lease: NetAttachment?, notes: [String]) {
         self.id = id; self.spec = spec; self.bootMs = bootMs; self.imageRef = imageRef; self.sizeInBytes = sizeInBytes
         self.mgr = mgr; self.container = container; self.runfs = runfs; self.vm = vm; self.joinedShares = joinedShares
+        self.lease = lease
         self.notes = notes
     }
 
     /// Boots a VM for `spec` and returns once its guest agent accepts commands.
-    static func start(_ spec: SandboxSpec, idPrefix: String = "hako") async throws -> Session {
+    /// `name` is how logs refer to the sandbox; the id is used when it is nil.
+    static func start(_ spec: SandboxSpec, idPrefix: String = "hako", name: String? = nil) async throws -> Session {
         try spec.validate()
         let log = Env.makeLogger(verbose: spec.verbose)
-        trace("manager init")
-        var mgr = try await Env.manager(logger: log, extraKernelArgs: spec.kernelArgs, network: spec.network, kernelOverride: spec.kernel)
         let id = "\(idPrefix)-\(UUID().uuidString.prefix(8).lowercased())"
+        trace("network \(spec.net)")
+        var lease: NetAttachment? = nil
+        // host-only goes through ContainerManager; every other mode puts a file-handle
+        // NIC in the configuration itself (an internal network has no gateway).
+        var network: Network? = nil
+        var nic: FileHandleNIC? = nil
+        var dns: [String] = []
+        var bootNotes: [String] = []
+        switch spec.net {
+        case .none: break
+        case .hostOnly: network = try VmnetNetwork(mode: .VMNET_HOST_MODE)
+        case .nat, .internal:
+            let mode = spec.net
+            let l = try await blocking { try NetLease.join(mode, sandbox: id) }
+            lease = l
+            nic = l.nic
+            dns = l.dns
+        case .egress(let profile):
+            let g = try EgressGateway(profile: profile, sandbox: name ?? id)
+            lease = g
+            nic = g.nic
+            dns = [g.dns]
+        case .bridged(let iface):
+            let host = try spec.ip.map(IPv4Host.parse)
+            let gw = spec.gateway.flatMap(IPv4Subnet.address)
+            let p = try await blocking { try VmnetPort(uplink: .bridged(iface), host: host, gateway: gw, sandbox: name ?? id) }
+            lease = p
+            nic = p.nic
+            dns = p.dns
+            bootNotes.append("bridged: \(p.summary)")
+        }
+        // Until the VM is up, any failure gives the address back.
+        var keepLease = false
+        defer { if !keepLease { lease?.close() } }
+        trace("manager init")
+        var mgr = try await Env.manager(logger: log, extraKernelArgs: spec.kernelArgs, network: network, kernelOverride: spec.kernel)
         let fm = FileManager.default
 
         trace("resolve image")
@@ -165,7 +216,7 @@ actor Session {
         // Register the writable shares before the guest can touch them: the first
         // session on a share records its protected paths, and the clean-up runs when
         // the last one leaves (see ShareRegistry).
-        var notes: [String] = []
+        var notes = bootNotes
         let shares = spec.mounts.filter { !$0.readOnly }.map { ShareRegistry.Share(root: $0.host, protect: spec.protect, extra: spec.extraProtected) }
         let joined = !shares.isEmpty || !(spec.verifyMounts ?? []).isEmpty
         if joined {
@@ -183,8 +234,12 @@ actor Session {
             // The VM gets the requested memory plus room for the guest kernel and agent.
             let overhead: UInt64 = spec.lean ? 32 : 128
             let vmRes = VMResources(cpus: spec.cpus, memoryInBytes: (spec.memoryMiB + overhead) * 1_048_576)
-            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: spec.network, vm: vmRes) { cfg in
+            let container = try await mgr.create(id, image: img, rootfs: rootfs, networking: network != nil, vm: vmRes) { cfg in
                 cfg.cpus = spec.cpus
+                if let nic {
+                    cfg.interfaces = [nic]
+                    if !dns.isEmpty { cfg.dns = .init(nameservers: dns) }
+                }
                 cfg.memoryInBytes = spec.memoryMiB * 1_048_576
                 cfg.process.arguments = spec.systemd ? ["/sbin/init"] : ["/bin/sh", "-c", "exec sleep infinity"]
                 if spec.lean {
@@ -245,8 +300,9 @@ actor Session {
             // Hypervisor-level handle for a hard stop when the guest agent is unresponsive.
             let vm = try? await container.withVirtualMachineInstance { $0 }
             keepDir = true
+            keepLease = true
             return Session(id: id, spec: spec, bootMs: Int(tBoot.ms), imageRef: ref, sizeInBytes: size, mgr: mgr,
-                           container: container, runfs: runfs, vm: vm, joinedShares: joined, notes: notes)
+                           container: container, runfs: runfs, vm: vm, joinedShares: joined, lease: lease, notes: notes)
         } catch {
             // Guest code may already have run (an init, the systemd probe): stop the VM
             // within a bound, then leave the shares so their clean-up runs.
@@ -258,6 +314,7 @@ actor Session {
                 }
             }
             try? mgr.delete(id)
+            if !stopped { lease?.park(); keepLease = true }
             if joined && stopped {
                 let r = await blocking { ShareRegistry.leave(dir: Env.sharesDir.path, session: id, quarantine: Env.quarantineDir.path) }
                 for p in r.restoredPaths + r.gitControl { warn("protected path put back: \(p)") }
@@ -451,6 +508,9 @@ actor Session {
             if r.value == nil { await hardStop() }
         }
         let vmGone = !vmStopFailed
+        // A VM that may still run keeps its address until this process exits.
+        // Closing stops a vmnet interface and joins its relay thread: off the actor's thread.
+        if vmGone { let l = lease; await blocking { l?.close() } } else { lease?.park() }
         // Clean up the shares once the VM is gone and no other sandbox uses them. If
         // the VM could not be confirmed stopped, the clean-up waits for this process
         // to exit (the share watcher does it then).

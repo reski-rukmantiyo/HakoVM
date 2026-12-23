@@ -24,8 +24,10 @@ flowchart LR
 ```
 
 Three things cross the line: the vsock control channel to the guest agent, the
-private disk, and the directories you named. There is no network device unless
-you pass `--network`, no clipboard, no shared kernel.
+private disk, and the directories you named, plus a network card unless you
+pass `--net none`. From the CLI the default is `--net nat`: the guest is
+online. The MCP server and the Claude Code hook default to `none`. There is no
+clipboard and no shared kernel.
 
 ## What hako assumes
 
@@ -43,7 +45,13 @@ Controls only count when the host enforces them. The ones hako relies on:
 |---|---|
 | No host path is visible except the shares | Virtualization.framework |
 | A `:ro` share cannot be written | Virtualization.framework (the share is read-only on the host side, not just mounted read-only in the guest) |
-| No network without `--network` | no network device is attached |
+| No network with `--net none` (CLI) or without `--allow-net` (MCP) | no network device is attached |
+| VMs on different NAT networks, and host-only VMs, cannot reach each other | vmnet, on the host |
+| An internal network has no route out, and a VM on it can only send from its own MAC and address | hako's switch, on the host |
+| An egress VM reaches only addresses DNS returned for allowed names; TLS must name one of them | hako's gateway, on the host |
+| A bridged VM sends onto the LAN only IPv4 and ARP, from the MAC vmnet gave it and the address hako leased for it; no IPv6, no DHCP | hako's relay, on the host |
+| MCP clients never get `bridged` | hako, before any VM starts |
+| MCP clients never get `host-only` or `bridged` | hako, before any VM starts |
 | Timeouts | host-side deadline, then a stop at the hypervisor |
 | Captured output is bounded | hako, on the host |
 | Links out of a share are removed; protected files are put back | hako, on the host, after the VM has stopped |
@@ -187,7 +195,16 @@ Each was reproduced against 0.4.0 in a VM before it was fixed.
 | # | Attempt | Result |
 |---|---|---|
 | G1 | List `/Users`, `/Volumes`; walk `..` above a share | Not present. `..` at a share root stays inside the share. |
-| G2 | Reach the network without `--network` | No network device is attached; nothing is reachable. |
+| G2 | Reach the network with `--net none` | No network device is attached; nothing is reachable. |
+| N1 | Reach a VM on another NAT network | No route. VMs on the same NAT network reach each other and get distinct addresses. |
+| N2 | From `host-only`, reach another host-only VM or the internet | Neither. The gateway (the Mac) answers. |
+| N3 | Get a network from MCP without asking, or `nat` without `--allow-net nat` | No network card; the request is refused. |
+| N4 | Ask MCP for `host-only` or `bridged` | Refused whatever the server's flags. |
+| N5 | From `internal`, reach the internet, the gateway or the Mac; send from another IP or MAC | None of it. Only the peers on the same internal network answer. |
+| N6 | From `egress`, resolve another name, connect to an address directly, use another DNS server, send a TLS server name the address was not resolved for, or use a listed name that resolves to 127.0.0.1 | All refused and logged. The listed name works over HTTP and HTTPS. |
+| N7 | From `bridged`, send from another address or MAC | Neither gets out; the leased address reaches the router. IPv6 and DHCP from the guest do not get out either (checked by hand and in unit tests). |
+| N8 | Use `--net` with `--network`, a missing network, a name with `../`, a NAT name for an internal network, or remove a network with members | Each exits 125; `hako ps` shows the member's mode. |
+| N9 | From `nat`, answer ARP for the gateway and send from a neighbour's address | The neighbour keeps the real gateway MAC; neither gets out. |
 | G3 | vsock to host CID 2 on common ports, and to CIDs 1 and 3 | No connection. Only the framework's agent port is wired. |
 | G5 | Fill the guest disk past its size | Stops at `--fs-size`. The host file is sparse. |
 | G6 | Fork bomb plus CPU spin under `--timeout` | Stopped at the timeout (4.3 s for a 4 s limit), reported as a timeout. |
@@ -201,11 +218,41 @@ forwarded unless you pass `--env`.
 
 ## Known limits
 
-- **`--network` is all or nothing.** With it the guest reaches the internet and
-  any service on the Mac that listens on all interfaces (through the NAT
-  gateway, `192.168.64.1`). Services bound to `127.0.0.1` are not reachable.
-  Hostname allowlists through a host-side proxy are on the roadmap. Until then:
-  install with network, commit, run without.
+- **The CLI default is online.** `nat` reaches the internet, every VM on the
+  same NAT network, and any service on the Mac that listens on all interfaces
+  (through the gateway, the `.1` of the network's subnet). `host-only` reaches
+  the Mac's services the same way, without the internet. Services bound to
+  `127.0.0.1` are not reachable. Pass `--net none` for untrusted work, or give
+  untrusted VMs a NAT network of their own (`hako network create`). For MCP,
+  `--allow-net nat:NAME` confines every tool call to that network; plain
+  `--allow-net nat` puts model-driven VMs on `nat:default` with the CLI's.
+  VMs on one NAT network reach each other on every port, but cannot pose as
+  the gateway or as each other: hako filters their ARP and source addresses.
+  A NAT guest also reaches whatever the Mac routes to: the LAN, and a VPN or
+  tailnet the Mac is on.
+  `egress:PROFILE` limits a guest to the host names you list.
+- **Egress checks names and addresses, not content.** A listed name on a shared
+  CDN address reaches other sites at that address too. Plain HTTP can send any
+  `Host` header there; the gateway cannot see it. Set `"tlsOnly": true` in the
+  profile to refuse connections that do not start with a TLS ClientHello. Even
+  then the gateway sees the TLS server name, not the HTTP `Host` header inside
+  the encrypted stream, so domain fronting works wherever the CDN allows it, and
+  Encrypted ClientHello hides the real name. A ClientHello split over several
+  TLS records is refused. A listed name that resolves to a private, VPN or
+  CGNAT address (10/8, 172.16/12, 192.168/16, 100.64/10) is refused unless the
+  profile sets `"allowPrivate": true`; loopback, the Mac's own addresses and
+  live vmnet subnets are refused always. Any port of an allowed address is
+  reached (SSH to an allowed Git host, for example). An address stays allowed
+  for the VM's life once DNS returned it (up to 4,096 addresses and 16
+  names each; TTLs are not followed). The profile is read when the VM boots.
+  Only TCP and DNS leave; DNS answers are A records only (no IPv6).
+- **`bridged` puts the guest on your LAN.** It reaches every device on it and
+  the Mac's own services, and they reach it. hako keeps it to its own MAC and
+  address, nothing more: what it does from that address is up to it. No root
+  is involved: vmnet grants bridged mode to any process with the
+  virtualization entitlement.
+- **An internal network is shared by every VM on it.** VMs on it reach each
+  other on any port. Give untrusted VMs a network of their own.
 - **Results come from the guest.** A grader, a CI gate or a script that trusts
   `exit 0` or a file the guest wrote is trusting the guest. Compute what
   matters on the host or in a second, clean VM ([RL environments](rl-environments.md)).
@@ -242,7 +289,7 @@ as unknown arguments, and the Claude Code hook has no way to pass them.
   remove the masked `/proc` paths. The host-side controls are unchanged: the
   shared init disk is read-only on the host side, `:ro` shares are enforced by
   the host, and the share guard runs. Inside the guest, root can do anything.
-  With `--network` and a writable share, that is an ordinary Linux machine with
+  With a network and a writable share, that is an ordinary Linux machine with
   access to your directory and your network.
 
 Details: [systemd-docker.md](systemd-docker.md).

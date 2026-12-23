@@ -5,3 +5,5 @@ __pycache__/
 *.pyc
 *.egg-info/
 swiftly.pkg
+scripts/install_security_tools.sh
+install.sh

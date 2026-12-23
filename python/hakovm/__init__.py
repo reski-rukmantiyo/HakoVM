@@ -103,6 +103,7 @@ class Hako:
         image: Optional[str] = None,
         mounts: Sequence[str] = (),
         allow_network: bool = False,
+        allow_net: Sequence[str] = (),
         allow_pull: bool = False,
         allow_mount_under: Sequence[str] = (),
         allow_commit_overwrite: bool = False,
@@ -122,6 +123,7 @@ class Hako:
         for m in mounts: argv += ["--mount", m]
         for d in allow_mount_under: argv += ["--allow-mount-under", d]
         if allow_network: argv.append("--allow-network")
+        if allow_net: argv += ["--allow-net", ",".join(allow_net)]
         if allow_pull: argv.append("--allow-pull")
         if allow_commit_overwrite: argv.append("--allow-commit-overwrite")
         if not protect: argv.append("--no-protect")
@@ -248,6 +250,7 @@ class Hako:
         env: Optional[Mapping[str, str]] = None,
         mounts: Optional[Iterable[str]] = None,
         network: Optional[bool] = None,
+        net: Optional[str] = None,
         timeout: Optional[int] = None,
         memory: Optional[int] = None,
         cpus: Optional[int] = None,
@@ -257,7 +260,7 @@ class Hako:
         return self._command("hako_run", {
             "command": command, "image": image, "from": from_, "commit": commit, "cwd": cwd,
             "env": dict(env) if env else None, "mounts": list(mounts) if mounts else None, "network": network,
-            "timeout": timeout, "memory": memory, "cpus": cpus, "stdin": stdin}, None)
+            "net": net, "timeout": timeout, "memory": memory, "cpus": cpus, "stdin": stdin}, None)
 
     def sandbox(
         self,
@@ -266,12 +269,13 @@ class Hako:
         from_: Optional[str] = None,
         mounts: Optional[Iterable[str]] = None,
         network: Optional[bool] = None,
+        net: Optional[str] = None,
         memory: Optional[int] = None,
         cpus: Optional[int] = None,
     ) -> "Sandbox":
         """Boot a VM that stays up until `stop()` (or the end of a `with` block)."""
         info = self._tool("sandbox_start", {"image": image, "from": from_, "mounts": list(mounts) if mounts else None,
-                                            "network": network, "memory": memory, "cpus": cpus})
+                                            "network": network, "net": net, "memory": memory, "cpus": cpus})
         return Sandbox(self, info)
 
     def commits(self) -> list:
